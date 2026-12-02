@@ -13,6 +13,7 @@ pub trait Agent: Send + Sync {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentKind {
+    Antigravity,
     Codex,
     Claude,
 }
@@ -20,13 +21,23 @@ pub enum AgentKind {
 impl AgentKind {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Antigravity => "antigravity",
             Self::Codex => "codex",
             Self::Claude => "claude",
         }
     }
 
+    /// The command Maid runs when an agent's config names no `bin`.
+    pub fn default_bin(self) -> &'static str {
+        match self {
+            Self::Antigravity => "agy",
+            Self::Codex | Self::Claude => self.as_str(),
+        }
+    }
+
     pub fn resume_command(self, session_id: &str) -> String {
         match self {
+            Self::Antigravity => format!("agy --conversation {session_id}"),
             Self::Codex => format!("codex resume --include-non-interactive --all {session_id}"),
             Self::Claude => format!("claude --resume {session_id}"),
         }

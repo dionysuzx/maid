@@ -1,6 +1,7 @@
 use anyhow::Result;
 use maid::{
     agent::{Agent, AgentKind, AgentPanel},
+    antigravity::AntigravityCli,
     claude::ClaudeCli,
     codex::CodexCli,
     config::{AgentConfig, Config},
@@ -129,6 +130,11 @@ async fn main() -> Result<()> {
 
 fn agent(config: &AgentConfig) -> Arc<dyn Agent> {
     match config.kind {
+        AgentKind::Antigravity => Arc::new(AntigravityCli::new(
+            config.bin.clone(),
+            config.model.clone(),
+            config.effort.clone(),
+        )),
         AgentKind::Codex => Arc::new(CodexCli::new(
             config.bin.clone(),
             config.model.clone(),

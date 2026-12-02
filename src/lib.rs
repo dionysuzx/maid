@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod agent_comment;
+pub mod antigravity;
 pub mod auto_review;
 pub mod claude;
 pub mod codex;
