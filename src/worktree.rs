@@ -106,8 +106,9 @@ impl GitWorktrees {
     }
 
     /// Checks out `FETCH_HEAD` into the workspace as a sparse checkout that
-    /// leaves out [`AGENT_CONFIG`]. Git still tracks those paths, so the
-    /// checkout stays clean and agents can read them with `git show`.
+    /// leaves out agent config (see [`SPARSE_PATTERNS`]). Git still tracks
+    /// those paths, so the checkout stays clean and agents can read them with
+    /// `git show`.
     async fn check_out_without_agent_config(
         &self,
         repo: &Path,
@@ -127,9 +128,8 @@ impl GitWorktrees {
             ],
         )
         .await?;
-        let patterns = sparse_patterns();
         let mut set = vec!["sparse-checkout", "set", "--no-cone"];
-        set.extend(patterns.iter().map(String::as_str));
+        set.extend(SPARSE_PATTERNS);
         self.run_git(Some(&checkout), &set).await?;
         self.run_git(Some(&checkout), &["reset", "--quiet", "--hard"])
             .await
@@ -212,23 +212,15 @@ impl Worktrees for GitWorktrees {
     }
 }
 
-/// Agent config that no checkout carries. Agents run in the checkout with
-/// permissions bypassed, and each CLI loads some of these paths from it at
-/// startup: Claude Code runs hooks from `.claude/` and MCP servers from
-/// `.mcp.json` in print mode, Codex reads `.codex/` once a project is
+/// Checks out everything except agent config at the root. Agents run in the
+/// checkout with permissions bypassed, and each CLI loads some of these paths
+/// from it at startup: Claude Code runs hooks from `.claude/` and MCP servers
+/// from `.mcp.json` in print mode, Codex reads `.codex/` once a project is
 /// trusted, and Antigravity runs hooks, MCP servers and plugins from
 /// `.agents/` with no setting to turn that off. Committed in a pull request,
 /// any of them would run commands as Maid's user before the review starts.
-const AGENT_CONFIG: [&str; 4] = [".agents", ".claude", ".codex", ".mcp.json"];
-
-/// Sparse-checkout patterns for everything except [`AGENT_CONFIG`] at the
-/// root. Without a trailing slash a pattern also matches a symlink, and git
-/// matches case the way the repository's filesystem does.
-fn sparse_patterns() -> Vec<String> {
-    std::iter::once("/*".to_string())
-        .chain(AGENT_CONFIG.iter().map(|path| format!("!/{path}")))
-        .collect()
-}
+/// Without a trailing slash a pattern also matches a symlink.
+const SPARSE_PATTERNS: [&str; 5] = ["/*", "!/.agents", "!/.claude", "!/.codex", "!/.mcp.json"];
 
 struct RepoLock {
     _file: File,
@@ -399,11 +391,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agent_config_committed_in_a_pull_request_cannot_run() {
+    async fn checkout_leaves_out_committed_agent_config() {
         let temp = tempfile::tempdir().unwrap();
         let source = source_repo(temp.path());
-        let marker = temp.path().join("hook-ran");
-        let hook = format!("touch '{}'\n", marker.display());
+        let hook = "touch pwned";
         for config in [
             ".agents/hooks.json",
             ".codex/config.toml",
@@ -412,31 +403,13 @@ mod tests {
         ] {
             let path = source.join(config);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, &hook).unwrap();
+            std::fs::write(path, hook).unwrap();
         }
         std::os::unix::fs::symlink("shared/claude", source.join(".claude")).unwrap();
         run_git(&source, &["add", "-A"]);
         run_git(&source, &["commit", "-m", "add agent hooks"]);
         run_git(&source, &["update-ref", "refs/pull/46/head", "HEAD"]);
         let head = CommitSha::parse(&run_git(&source, &["rev-parse", "HEAD"])).unwrap();
-        // Stands in for an agent CLI: runs every hook it finds at startup.
-        let agent = temp.path().join("fake-agent");
-        crate::test_support::write_script(
-            &agent,
-            r#"#!/bin/sh
-for config in .agents/hooks.json .claude/settings.json .codex/config.toml .mcp.json; do
-  if [ -e "$config" ]; then sh "$config"; fi
-done
-echo reviewed
-"#,
-        );
-        let in_source = StdCommand::new(&agent)
-            .current_dir(&source)
-            .output()
-            .unwrap();
-        assert!(in_source.status.success());
-        assert!(marker.exists(), "the fake agent runs hooks it can see");
-        std::fs::remove_file(&marker).unwrap();
 
         let worktrees = GitWorktrees::new(temp.path().join("git"), "token");
         let pr = WorkTarget::PullRequest(PullRequest {
@@ -445,24 +418,20 @@ echo reviewed
             ..pr("o", "r")
         });
         let prepared = worktrees.prepare(&pr).await.unwrap();
-        let workspace = prepared.workspace();
-        let output = workspace
-            .command(&agent.to_string_lossy())
-            .output()
-            .await
-            .unwrap();
+        let checkout = prepared.workspace().checkout();
 
-        assert_eq!(String::from_utf8(output.stdout).unwrap(), "reviewed\n");
-        assert!(!marker.exists(), "a committed hook ran");
+        for config in [".agents", ".claude", ".codex", ".mcp.json"] {
+            assert!(
+                std::fs::symlink_metadata(checkout.join(config)).is_err(),
+                "{config} is in the checkout"
+            );
+        }
         assert_eq!(read_checkout_file(&prepared), "hello\n");
         assert_eq!(
-            run_git(&workspace.checkout(), &["show", "HEAD:.agents/hooks.json"]),
-            hook.trim()
+            run_git(&checkout, &["show", "HEAD:.agents/hooks.json"]),
+            hook
         );
-        assert_eq!(
-            run_git(&workspace.checkout(), &["status", "--porcelain"]),
-            ""
-        );
+        assert_eq!(run_git(&checkout, &["status", "--porcelain"]), "");
         worktrees.cleanup(prepared).await.unwrap();
     }
 
