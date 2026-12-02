@@ -8,45 +8,96 @@ pub enum AgentReply<'a> {
     Failed,
 }
 
+/// GitHub rejects a comment body longer than this many characters.
+const GITHUB_COMMENT_LIMIT: usize = 65_536;
+/// Room kept for headings, separators, fences, and truncation notes when the
+/// replies and prompt are cut to fit.
+const LAYOUT_ALLOWANCE: usize = 4_096;
+const TRUNCATED_NOTE: &str = "_Truncated to fit GitHub's comment limit._";
+
 /// One section per agent, in panel order, then the exact prompt every agent
 /// received. Each section names its commit, since the author may push again
 /// before the comment posts. GitHub links the bare SHA.
+///
+/// GitHub rejects an over-long comment outright, which would lose every
+/// reply, so when the whole comment does not fit, each reply and the prompt
+/// is cut to an equal share of the limit.
 pub fn agent_comment(
     commit: Option<&CommitSha>,
     replies: &[(&AgentLabel, AgentReply<'_>)],
     prompt: &str,
 ) -> String {
+    let comment = render(commit, replies, prompt, usize::MAX);
+    if comment.chars().count() <= GITHUB_COMMENT_LIMIT {
+        return comment;
+    }
+
+    let share = (GITHUB_COMMENT_LIMIT - LAYOUT_ALLOWANCE) / (replies.len() + 1);
+    render(commit, replies, prompt, share)
+}
+
+/// Renders the comment with each reply and the prompt cut to `max_chars`.
+fn render(
+    commit: Option<&CommitSha>,
+    replies: &[(&AgentLabel, AgentReply<'_>)],
+    prompt: &str,
+    max_chars: usize,
+) -> String {
     let sections: Vec<String> = replies
         .iter()
-        .map(|(label, reply)| agent_section(label, commit, *reply))
+        .map(|(label, reply)| agent_section(label, commit, *reply, max_chars))
         .collect();
 
     format!(
         "{}\n\n{}",
         sections.join("\n\n---\n\n"),
-        prompt_details(prompt)
+        prompt_details(prompt, max_chars)
     )
 }
 
-fn agent_section(label: &AgentLabel, commit: Option<&CommitSha>, reply: AgentReply<'_>) -> String {
+fn agent_section(
+    label: &AgentLabel,
+    commit: Option<&CommitSha>,
+    reply: AgentReply<'_>,
+    max_chars: usize,
+) -> String {
     let at = commit
         .map(|commit| format!("\nAt {commit}."))
         .unwrap_or_default();
     let body = match reply {
-        AgentReply::Responded(response) => response,
-        AgentReply::Failed => "Failed. The error is in Maid's logs.",
+        AgentReply::Responded(response) => match truncated(response, max_chars) {
+            None => response.to_string(),
+            // Fenced, so markdown cut mid-block cannot spill into later sections.
+            Some(start) => format!("{}\n\n{TRUNCATED_NOTE}", fenced(start)),
+        },
+        AgentReply::Failed => "Failed. The error is in Maid's logs.".to_string(),
     };
     format!("### {label}{at}\n\n{body}")
 }
 
-/// Collapsed, and fenced longer than any backtick run inside the prompt, so a
-/// quoted code block cannot close the fence early.
-fn prompt_details(prompt: &str) -> String {
-    let fence = "`".repeat(longest_backtick_run(prompt).max(2) + 1);
+/// Collapsed, and fenced so a quoted code block cannot end it early.
+fn prompt_details(prompt: &str, max_chars: usize) -> String {
+    let (shown, note) = match truncated(prompt, max_chars) {
+        None => (prompt, String::new()),
+        Some(start) => (start, format!("\n\n{TRUNCATED_NOTE}")),
+    };
     format!(
-        "<details>\n<summary>Input prompt</summary>\n\n{fence}text\n{}\n{fence}\n\n</details>",
-        prompt.trim_end()
+        "<details>\n<summary>Input prompt</summary>\n\n{}{note}\n\n</details>",
+        fenced(shown)
     )
+}
+
+/// A `text` code block fenced longer than any backtick run inside `text`.
+fn fenced(text: &str) -> String {
+    let fence = "`".repeat(longest_backtick_run(text).max(2) + 1);
+    format!("{fence}text\n{}\n{fence}", text.trim_end())
+}
+
+/// The first `max_chars` characters of `text`, or `None` when it already fits.
+fn truncated(text: &str, max_chars: usize) -> Option<&str> {
+    text.char_indices()
+        .nth(max_chars)
+        .map(|(end, _)| &text[..end])
 }
 
 fn longest_backtick_run(text: &str) -> usize {
@@ -112,5 +163,29 @@ mod tests {
         );
 
         assert!(comment.contains("\n`````text\nquoted:\n````rust\nfn main() {}\n````\n`````\n"));
+    }
+
+    #[test]
+    fn cuts_long_replies_and_prompt_to_fit_github_comment_limit() {
+        let antigravity = label(AgentKind::Antigravity, "gemini-4-neon-high");
+        let claude = label(AgentKind::Claude, "claude-opus-5-5");
+        let codex = label(AgentKind::Codex, "gpt-5.5");
+        let long_reply = format!("```rust\n{}", "é".repeat(40_000));
+
+        let comment = agent_comment(
+            None,
+            &[
+                (&antigravity, AgentReply::Responded(&long_reply)),
+                (&claude, AgentReply::Responded("short review")),
+                (&codex, AgentReply::Responded(&long_reply)),
+            ],
+            &"p".repeat(40_000),
+        );
+
+        assert!(comment.chars().count() <= GITHUB_COMMENT_LIMIT);
+        assert!(comment.contains("### claude · claude-opus-5-5 · high\n\nshort review\n\n---"));
+        assert!(comment.contains("### codex · gpt-5.5 · high\n\n````text\n```rust\n"));
+        assert_eq!(comment.matches(TRUNCATED_NOTE).count(), 3);
+        assert!(comment.ends_with(&format!("```\n\n{TRUNCATED_NOTE}\n\n</details>")));
     }
 }
