@@ -78,7 +78,7 @@ impl Agent for AntigravityCli {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let result = final_result(&output.stdout)
             .ok_or_else(|| anyhow!("Antigravity printed no result: {}", stderr.trim()))?;
-        if !output.status.success() || result.status != SUCCESS {
+        if !output.status.success() || result.status != "SUCCESS" {
             let reason = result.error.as_deref().unwrap_or(stderr.trim());
             return Err(anyhow!(
                 "Antigravity exited with {} and status {}: {reason}",
@@ -113,8 +113,6 @@ fn final_result(stdout: &[u8]) -> Option<AntigravityResult> {
             _ => None,
         })
 }
-
-const SUCCESS: &str = "SUCCESS";
 
 #[derive(Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
