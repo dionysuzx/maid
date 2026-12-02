@@ -10,9 +10,6 @@ pub enum AgentReply<'a> {
 
 /// GitHub rejects a comment body longer than this many characters.
 const GITHUB_COMMENT_LIMIT: usize = 65_536;
-/// Room kept for headings, separators, fences, and truncation notes when the
-/// replies and prompt are cut to fit.
-const LAYOUT_ALLOWANCE: usize = 4_096;
 const TRUNCATED_NOTE: &str = "_Truncated to fit GitHub's comment limit._";
 
 /// One section per agent, in panel order, then the exact prompt every agent
@@ -21,19 +18,20 @@ const TRUNCATED_NOTE: &str = "_Truncated to fit GitHub's comment limit._";
 ///
 /// GitHub rejects an over-long comment outright, which would lose every
 /// reply, so when the whole comment does not fit, each reply and the prompt
-/// is cut to an equal share of the limit.
+/// is cut to an equal share that shrinks until it fits. The share is measured
+/// rather than computed because fences grow with the backticks they enclose.
 pub fn agent_comment(
     commit: Option<&CommitSha>,
     replies: &[(&AgentLabel, AgentReply<'_>)],
     prompt: &str,
 ) -> String {
-    let comment = render(commit, replies, prompt, usize::MAX);
-    if comment.chars().count() <= GITHUB_COMMENT_LIMIT {
-        return comment;
+    let mut comment = render(commit, replies, prompt, usize::MAX);
+    let mut share = GITHUB_COMMENT_LIMIT / (replies.len() + 1);
+    while comment.chars().count() > GITHUB_COMMENT_LIMIT && share > 0 {
+        comment = render(commit, replies, prompt, share);
+        share = share * 9 / 10;
     }
-
-    let share = (GITHUB_COMMENT_LIMIT - LAYOUT_ALLOWANCE) / (replies.len() + 1);
-    render(commit, replies, prompt, share)
+    comment
 }
 
 /// Renders the comment with each reply and the prompt cut to `max_chars`.
@@ -187,5 +185,26 @@ mod tests {
         assert!(comment.contains("### codex · gpt-5.5 · high\n\n````text\n```rust\n"));
         assert_eq!(comment.matches(TRUNCATED_NOTE).count(), 3);
         assert!(comment.ends_with(&format!("```\n\n{TRUNCATED_NOTE}\n\n</details>")));
+    }
+
+    #[test]
+    fn fits_github_comment_limit_when_fences_grow_with_backticks() {
+        let antigravity = label(AgentKind::Antigravity, "gemini-4-neon-high");
+        let claude = label(AgentKind::Claude, "claude-opus-5-5");
+        let codex = label(AgentKind::Codex, "gpt-5.5");
+        let backticks = "`".repeat(40_000);
+
+        let comment = agent_comment(
+            None,
+            &[
+                (&antigravity, AgentReply::Responded(&backticks)),
+                (&claude, AgentReply::Responded(&backticks)),
+                (&codex, AgentReply::Responded(&backticks)),
+            ],
+            &backticks,
+        );
+
+        assert!(comment.chars().count() <= GITHUB_COMMENT_LIMIT);
+        assert_eq!(comment.matches(TRUNCATED_NOTE).count(), 4);
     }
 }
