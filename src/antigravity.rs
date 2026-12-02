@@ -6,8 +6,9 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use serde::Deserialize;
 use std::process::Stdio;
+use tokio::io::AsyncWriteExt;
 
-/// Runs the Antigravity CLI (`agy`) in print mode without permission checks,
+/// Runs the Antigravity CLI (`agy`) headless without permission checks,
 /// matching Codex's full-access sandbox.
 #[derive(Clone, Debug)]
 pub struct AntigravityCli {
@@ -38,28 +39,45 @@ impl Agent for AntigravityCli {
         &self.label
     }
 
-    /// `agy` documents no plain-text stdin prompt, so the prompt is an argument.
+    /// Sends the prompt as one stream-json message on stdin, which keeps it
+    /// out of the process list, then closes stdin so `agy` exits after the
+    /// turn.
     async fn run(&self, workspace: &Workspace, prompt: &str) -> Result<AgentRun> {
-        let output = workspace
+        let mut child = workspace
             .command(&self.bin)
+            .arg("--input-format")
+            .arg("stream-json")
             .arg("--output-format")
-            .arg("json")
+            .arg("stream-json")
             .arg("--dangerously-skip-permissions")
             .arg("--model")
             .arg(&self.label.model)
             .arg("--effort")
             .arg(&self.label.effort)
-            .arg("--print")
-            .arg(prompt)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
-            .output()
-            .await
-            .with_context(|| format!("failed to run {}", self.bin))?;
+            .spawn()
+            .with_context(|| format!("failed to start {}", self.bin))?;
 
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("failed to open Antigravity stdin"))?;
+        stdin
+            .write_all(&user_message(prompt))
+            .await
+            .context("failed to write Antigravity prompt")?;
+        drop(stdin);
+
+        let output = child
+            .wait_with_output()
+            .await
+            .context("Antigravity failed to run")?;
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let result = serde_json::from_slice::<AntigravityResult>(&output.stdout)
-            .with_context(|| format!("Antigravity printed no JSON result: {}", stderr.trim()))?;
+        let result = final_result(&output.stdout)
+            .ok_or_else(|| anyhow!("Antigravity printed no result: {}", stderr.trim()))?;
         if !output.status.success() || result.status != SUCCESS {
             let reason = result.error.as_deref().unwrap_or(stderr.trim());
             return Err(anyhow!(
@@ -80,9 +98,34 @@ impl Agent for AntigravityCli {
     }
 }
 
+fn user_message(prompt: &str) -> Vec<u8> {
+    let message = serde_json::json!({"event": "user", "message": {"content": prompt}});
+    format!("{message}\n").into_bytes()
+}
+
+/// The `result` event that ends the turn in `agy`'s stream-json output.
+fn final_result(stdout: &[u8]) -> Option<AntigravityResult> {
+    stdout
+        .split(|byte| *byte == b'\n')
+        .rev()
+        .find_map(|line| match serde_json::from_slice(line) {
+            Ok(StreamEvent::Result { result }) => Some(result),
+            _ => None,
+        })
+}
+
 const SUCCESS: &str = "SUCCESS";
 
-/// The object `agy --output-format json` prints when the run ends.
+#[derive(Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum StreamEvent {
+    Result {
+        result: AntigravityResult,
+    },
+    #[serde(other)]
+    Other,
+}
+
 #[derive(Deserialize)]
 struct AntigravityResult {
     status: String,
@@ -106,20 +149,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_passes_the_prompt_as_an_argument_and_reads_the_json_result() {
+    async fn run_sends_the_prompt_on_stdin_and_reads_the_result_event() {
         let temp = tempfile::tempdir().unwrap();
         let bin = fake_agy(
             temp.path(),
             r#"#!/bin/sh
-printf '%s\n' "$@" > args
-printf '%s' '{"conversation_id":"conversation-1","status":"SUCCESS","response":"  review  ","duration_seconds":1.5,"num_turns":2}'
+printf '%s\n' "$*" > args
+cat > stdin
+echo '{"event":"init","conversation_id":"conversation-1","init":{"cwd":"."}}'
+echo 'not json'
+echo '{"event":"step_update","step_update":{"text_delta":"rev"}}'
+echo '{"event":"result","result":{"conversation_id":"conversation-1","status":"SUCCESS","response":"  review  ","num_turns":2}}'
 "#,
         );
 
         let workspace = Workspace::create_in(temp.path()).unwrap();
 
         let run = AntigravityCli::new(bin, "gemini-4-neon-high", "high")
-            .run(&workspace, "please review\n-- carefully")
+            .run(&workspace, "please review\n\"carefully\"")
             .await
             .unwrap();
 
@@ -132,8 +179,12 @@ printf '%s' '{"conversation_id":"conversation-1","status":"SUCCESS","response":"
         );
         assert_eq!(
             fs::read_to_string(workspace.checkout().join("args")).unwrap(),
-            "--output-format\njson\n--dangerously-skip-permissions\n--model\ngemini-4-neon-high\n\
-             --effort\nhigh\n--print\nplease review\n-- carefully\n"
+            "--input-format stream-json --output-format stream-json \
+             --dangerously-skip-permissions --model gemini-4-neon-high --effort high\n"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.checkout().join("stdin")).unwrap(),
+            "{\"event\":\"user\",\"message\":{\"content\":\"please review\\n\\\"carefully\\\"\"}}\n"
         );
     }
 
@@ -143,7 +194,8 @@ printf '%s' '{"conversation_id":"conversation-1","status":"SUCCESS","response":"
         let bin = fake_agy(
             temp.path(),
             r#"#!/bin/sh
-printf '%s' '{"conversation_id":"","status":"ERROR","response":"","error":"invalid model selection"}'
+cat >/dev/null
+echo '{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"invalid model selection"}}'
 exit 1
 "#,
         );
@@ -166,8 +218,9 @@ exit 1
         let bin = fake_agy(
             temp.path(),
             r#"#!/bin/sh
+cat >/dev/null
 echo 'turn canceled' >&2
-printf '%s' '{"conversation_id":"conversation-1","status":"CANCELED","response":"partial"}'
+echo '{"event":"result","result":{"conversation_id":"conversation-1","status":"CANCELED","response":"partial"}}'
 "#,
         );
 
@@ -179,6 +232,29 @@ printf '%s' '{"conversation_id":"conversation-1","status":"CANCELED","response":
         assert!(
             err.to_string().ends_with("status CANCELED: turn canceled"),
             "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_fails_with_stderr_when_no_result_event_arrives() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = fake_agy(
+            temp.path(),
+            r#"#!/bin/sh
+cat >/dev/null
+echo 'authentication required' >&2
+exit 1
+"#,
+        );
+
+        let err = AntigravityCli::new(bin, "gemini-4-neon-high", "high")
+            .run(&Workspace::create_in(temp.path()).unwrap(), "p")
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "Antigravity printed no result: authentication required"
         );
     }
 }
