@@ -237,8 +237,20 @@ impl Worktrees for GitWorktrees {
 
 /// Paths agent CLIs load from the checkout at startup (hooks, MCP servers,
 /// plugins). A PR could use them to run commands as Maid's user, so they're
-/// left out. No trailing slash, so a symlink matches too.
-const SPARSE_PATTERNS: [&str; 5] = ["/*", "!/.agents", "!/.claude", "!/.codex", "!/.mcp.json"];
+/// left out. Antigravity also reads `.agent`, `_agent` and `_agents`, and
+/// `.gemini/config.json` can point it at another folder. No trailing slash,
+/// so a symlink matches too.
+const SPARSE_PATTERNS: [&str; 9] = [
+    "/*",
+    "!/.agent",
+    "!/.agents",
+    "!/_agent",
+    "!/_agents",
+    "!/.claude",
+    "!/.codex",
+    "!/.gemini",
+    "!/.mcp.json",
+];
 
 struct RepoLock {
     _file: File,
@@ -414,8 +426,12 @@ mod tests {
         let source = source_repo(temp.path());
         let hook = "touch pwned";
         for config in [
+            ".agent/hooks.json",
             ".agents/hooks.json",
+            "_agent/hooks.json",
+            "_agents/hooks.json",
             ".codex/config.toml",
+            ".gemini/config.json",
             ".mcp.json",
             "shared/claude/settings.json",
         ] {
@@ -438,7 +454,16 @@ mod tests {
         let prepared = worktrees.prepare(&pr).await.unwrap();
         let checkout = prepared.workspace().checkout();
 
-        for config in [".agents", ".claude", ".codex", ".mcp.json"] {
+        for config in [
+            ".agent",
+            ".agents",
+            "_agent",
+            "_agents",
+            ".claude",
+            ".codex",
+            ".gemini",
+            ".mcp.json",
+        ] {
             assert!(
                 std::fs::symlink_metadata(checkout.join(config)).is_err(),
                 "{config} is in the checkout"
