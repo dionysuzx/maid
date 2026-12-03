@@ -438,7 +438,7 @@ effort = "max"
 
 [[agents]]
 kind = "antigravity"
-model = "gemini-4-neon-high"
+model = "gemini-4-neon"
 effort = "high"
 
 [prompts]
@@ -499,7 +499,7 @@ pull_request_opened = "review {{{{pr_url}}}}"
                 AgentConfig {
                     kind: AgentKind::Antigravity,
                     bin: "agy".to_string(),
-                    model: "gemini-4-neon-high".to_string(),
+                    model: "gemini-4-neon".to_string(),
                     effort: "high".to_string(),
                 },
             ]

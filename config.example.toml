@@ -89,11 +89,12 @@ please review
 # in its own worktree, and Maid posts one comment with a section per agent in
 # this order. Each section names the agent's kind, model, and effort. `bin`
 # defaults to `agy` for antigravity and to the kind otherwise. Codex receives
-# `effort` as model_reasoning_effort. Antigravity model slugs come from
-# `agy models`.
+# `effort` as model_reasoning_effort. For Antigravity, use the model family
+# from `agy models` without its effort suffix (`gemini-4-neon`, not
+# `gemini-4-neon-high`); agy rejects a suffix that disagrees with `effort`.
 [[agents]]
 kind = "antigravity"
-model = "gemini-4-neon-high"
+model = "gemini-4-neon"
 effort = "high"
 
 [[agents]]

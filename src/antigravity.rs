@@ -163,7 +163,7 @@ echo '{"event":"result","result":{"conversation_id":"conversation-1","status":"S
 
         let workspace = Workspace::create_in(temp.path()).unwrap();
 
-        let run = AntigravityCli::new(bin, "gemini-4-neon-high", "high")
+        let run = AntigravityCli::new(bin, "gemini-4-neon", "high")
             .run(&workspace, "please review\n\"carefully\"")
             .await
             .unwrap();
@@ -178,7 +178,7 @@ echo '{"event":"result","result":{"conversation_id":"conversation-1","status":"S
         assert_eq!(
             fs::read_to_string(workspace.checkout().join("args")).unwrap(),
             "--input-format stream-json --output-format stream-json \
-             --dangerously-skip-permissions --model gemini-4-neon-high --effort high\n"
+             --dangerously-skip-permissions --model gemini-4-neon --effort high\n"
         );
         assert_eq!(
             fs::read_to_string(workspace.checkout().join("stdin")).unwrap(),
@@ -222,7 +222,7 @@ echo '{"event":"result","result":{"conversation_id":"conversation-1","status":"C
 "#,
         );
 
-        let err = AntigravityCli::new(bin, "gemini-4-neon-high", "high")
+        let err = AntigravityCli::new(bin, "gemini-4-neon", "high")
             .run(&Workspace::create_in(temp.path()).unwrap(), "p")
             .await
             .unwrap_err();
@@ -245,7 +245,7 @@ exit 1
 "#,
         );
 
-        let err = AntigravityCli::new(bin, "gemini-4-neon-high", "high")
+        let err = AntigravityCli::new(bin, "gemini-4-neon", "high")
             .run(&Workspace::create_in(temp.path()).unwrap(), "p")
             .await
             .unwrap_err();
