@@ -296,7 +296,7 @@ fn required_agents(value: Option<Vec<AgentFile>>) -> Result<Vec<AgentConfig>> {
 fn agent_config(agent: AgentFile) -> Result<AgentConfig> {
     Ok(AgentConfig {
         kind: agent.kind,
-        bin: normalize_command(non_empty(agent.bin), agent.kind.as_str())?,
+        bin: normalize_command(non_empty(agent.bin), agent.kind.default_bin())?,
         model: required_string(agent.model, "model")?,
         effort: required_string(agent.effort, "effort")?,
     })
@@ -436,6 +436,11 @@ kind = "claude"
 model = "claude-test"
 effort = "max"
 
+[[agents]]
+kind = "antigravity"
+model = "gemini-4-neon-high"
+effort = "high"
+
 [prompts]
 mention = "mention {{{{cleaned_text}}}}"
 pull_request_opened = "review {{{{pr_url}}}}"
@@ -491,6 +496,12 @@ pull_request_opened = "review {{{{pr_url}}}}"
                     model: "claude-test".to_string(),
                     effort: "max".to_string(),
                 },
+                AgentConfig {
+                    kind: AgentKind::Antigravity,
+                    bin: "agy".to_string(),
+                    model: "gemini-4-neon-high".to_string(),
+                    effort: "high".to_string(),
+                },
             ]
         );
         let prompts = config.prompts.unwrap();
@@ -512,7 +523,10 @@ pull_request_opened = "review {{{{pr_url}}}}"
             .into_iter()
             .map(|agent| agent.kind)
             .collect();
-        assert_eq!(kinds, vec![AgentKind::Codex, AgentKind::Claude]);
+        assert_eq!(
+            kinds,
+            vec![AgentKind::Antigravity, AgentKind::Claude, AgentKind::Codex]
+        );
         assert!(required_prompts(config.prompts).is_ok());
     }
 

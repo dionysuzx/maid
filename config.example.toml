@@ -84,18 +84,25 @@ Review request:
 please review
 """
 
-# Required. The coding agents Maid runs, one entry per kind ("codex" or
-# "claude"). Reviews and mentions run every agent in parallel, each in its own
-# worktree, and Maid posts one comment with a section per agent in this order.
-# Each section names the agent's kind, model, and effort. `bin` defaults to the
-# kind. Codex receives `effort` as model_reasoning_effort.
+# Required. The coding agents Maid runs, one entry per kind ("antigravity",
+# "claude" or "codex"). Reviews and mentions run every agent in parallel, each
+# in its own worktree, and Maid posts one comment with a section per agent in
+# this order. Each section names the agent's kind, model, and effort. `bin`
+# defaults to `agy` for antigravity and to the kind otherwise. Codex receives
+# `effort` as model_reasoning_effort. Antigravity model slugs come from
+# `agy models`.
 [[agents]]
-kind = "codex"
-model = "gpt-5.5"
+kind = "antigravity"
+model = "gemini-4-neon-high"
 effort = "high"
 
 [[agents]]
 kind = "claude"
 bin = "claude"
 model = "claude-opus-5-5"
+effort = "high"
+
+[[agents]]
+kind = "codex"
+model = "gpt-5.5"
 effort = "high"
