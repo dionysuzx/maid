@@ -106,13 +106,9 @@ impl GitWorktrees {
         ))
     }
 
-    /// Checks out `FETCH_HEAD` into the workspace as a sparse checkout that
-    /// leaves out agent config (see [`SPARSE_PATTERNS`]). Git still tracks
-    /// those paths, so the checkout stays clean and agents can read them with
-    /// `git show`. Sparse checkout is on only for the `reset`, which marks the
-    /// paths skip-worktree in the index, so nothing is written to the shared
-    /// repository config. `git sparse-checkout` would write it, and Git before
-    /// 2.36 then marks every worktree as bare.
+    /// Checks out `FETCH_HEAD` without agent config (see [`SPARSE_PATTERNS`]).
+    /// Git marks those paths skip-worktree, so `git status` stays clean and
+    /// agents can still read them with `git show`.
     async fn check_out_without_agent_config(
         &self,
         repo: &Path,
@@ -143,6 +139,8 @@ impl GitWorktrees {
             tokio::fs::create_dir_all(info_dir).await?;
         }
         tokio::fs::write(&patterns_file, SPARSE_PATTERNS.join("\n")).await?;
+        // Sparse checkout is enabled for this one command. `git sparse-checkout`
+        // would write shared config, which breaks worktrees on Git before 2.36.
         self.run_git(
             Some(&checkout),
             &[
@@ -237,14 +235,9 @@ impl Worktrees for GitWorktrees {
     }
 }
 
-/// Checks out everything except agent config at the root. Agents run in the
-/// checkout with permissions bypassed, and each CLI loads some of these paths
-/// from it at startup: Claude Code runs hooks from `.claude/` and MCP servers
-/// from `.mcp.json` in print mode, Codex reads `.codex/` once a project is
-/// trusted, and Antigravity runs hooks, MCP servers and plugins from
-/// `.agents/` with no setting to turn that off. Committed in a pull request,
-/// any of them would run commands as Maid's user before the review starts.
-/// Without a trailing slash a pattern also matches a symlink.
+/// Paths agent CLIs load from the checkout at startup (hooks, MCP servers,
+/// plugins). A PR could use them to run commands as Maid's user, so they're
+/// left out. No trailing slash, so a symlink matches too.
 const SPARSE_PATTERNS: [&str; 5] = ["/*", "!/.agents", "!/.claude", "!/.codex", "!/.mcp.json"];
 
 struct RepoLock {
