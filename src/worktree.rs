@@ -79,7 +79,8 @@ impl GitWorktrees {
         Ok(GitDirOwner { _lock: lock })
     }
 
-    async fn run_git(&self, cwd: Option<&Path>, args: &[&str]) -> Result<()> {
+    /// Runs git and returns its trimmed stdout.
+    async fn run_git(&self, cwd: Option<&Path>, args: &[&str]) -> Result<String> {
         let mut command = Command::new("git");
         command
             .args(args)
@@ -95,7 +96,7 @@ impl GitWorktrees {
 
         let output = command.output().await.context("failed to run git")?;
         if output.status.success() {
-            return Ok(());
+            return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
         }
 
         Err(anyhow!(
@@ -108,7 +109,10 @@ impl GitWorktrees {
     /// Checks out `FETCH_HEAD` into the workspace as a sparse checkout that
     /// leaves out agent config (see [`SPARSE_PATTERNS`]). Git still tracks
     /// those paths, so the checkout stays clean and agents can read them with
-    /// `git show`.
+    /// `git show`. Sparse checkout is on only for the `reset`, which marks the
+    /// paths skip-worktree in the index, so nothing is written to the shared
+    /// repository config. `git sparse-checkout` would write it, and Git before
+    /// 2.36 then marks every worktree as bare.
     async fn check_out_without_agent_config(
         &self,
         repo: &Path,
@@ -128,11 +132,31 @@ impl GitWorktrees {
             ],
         )
         .await?;
-        let mut set = vec!["sparse-checkout", "set", "--no-cone"];
-        set.extend(SPARSE_PATTERNS);
-        self.run_git(Some(&checkout), &set).await?;
-        self.run_git(Some(&checkout), &["reset", "--quiet", "--hard"])
-            .await
+        let patterns_file = checkout.join(
+            self.run_git(
+                Some(&checkout),
+                &["rev-parse", "--git-path", "info/sparse-checkout"],
+            )
+            .await?,
+        );
+        if let Some(info_dir) = patterns_file.parent() {
+            tokio::fs::create_dir_all(info_dir).await?;
+        }
+        tokio::fs::write(&patterns_file, SPARSE_PATTERNS.join("\n")).await?;
+        self.run_git(
+            Some(&checkout),
+            &[
+                "-c",
+                "core.sparseCheckout=true",
+                "-c",
+                "core.sparseCheckoutCone=false",
+                "reset",
+                "--quiet",
+                "--hard",
+            ],
+        )
+        .await?;
+        Ok(())
     }
 
     async fn acquire_repo_lock(&self, repo: &Path) -> Result<RepoLock> {
@@ -208,7 +232,8 @@ impl Worktrees for GitWorktrees {
             .await
             .with_context(|| format!("failed to remove {}", workspace.root().display()))?;
         let _lock = self.acquire_repo_lock(repo).await?;
-        self.run_git(Some(repo), &["worktree", "prune"]).await
+        self.run_git(Some(repo), &["worktree", "prune"]).await?;
+        Ok(())
     }
 }
 
