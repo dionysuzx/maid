@@ -79,7 +79,8 @@ impl GitWorktrees {
         Ok(GitDirOwner { _lock: lock })
     }
 
-    async fn run_git(&self, cwd: Option<&Path>, args: &[&str]) -> Result<()> {
+    /// Runs git and returns its trimmed stdout.
+    async fn run_git(&self, cwd: Option<&Path>, args: &[&str]) -> Result<String> {
         let mut command = Command::new("git");
         command
             .args(args)
@@ -95,7 +96,7 @@ impl GitWorktrees {
 
         let output = command.output().await.context("failed to run git")?;
         if output.status.success() {
-            return Ok(());
+            return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
         }
 
         Err(anyhow!(
@@ -103,6 +104,57 @@ impl GitWorktrees {
             args.join(" "),
             String::from_utf8_lossy(&output.stderr).trim()
         ))
+    }
+
+    /// Checks out `FETCH_HEAD` without agent config (see [`SPARSE_PATTERNS`]).
+    /// Git marks those paths skip-worktree, so `git status` stays clean and
+    /// agents can still read them with `git show`.
+    async fn check_out_without_agent_config(
+        &self,
+        repo: &Path,
+        workspace: &Workspace,
+    ) -> Result<()> {
+        let checkout = workspace.checkout();
+        let checkout_arg = checkout.to_string_lossy();
+        self.run_git(
+            Some(repo),
+            &[
+                "worktree",
+                "add",
+                "--no-checkout",
+                "--detach",
+                &checkout_arg,
+                "FETCH_HEAD",
+            ],
+        )
+        .await?;
+        let patterns_file = checkout.join(
+            self.run_git(
+                Some(&checkout),
+                &["rev-parse", "--git-path", "info/sparse-checkout"],
+            )
+            .await?,
+        );
+        if let Some(info_dir) = patterns_file.parent() {
+            tokio::fs::create_dir_all(info_dir).await?;
+        }
+        tokio::fs::write(&patterns_file, SPARSE_PATTERNS.join("\n")).await?;
+        // Sparse checkout is enabled for this one command. `git sparse-checkout`
+        // would write shared config, which breaks worktrees on Git before 2.36.
+        self.run_git(
+            Some(&checkout),
+            &[
+                "-c",
+                "core.sparseCheckout=true",
+                "-c",
+                "core.sparseCheckoutCone=false",
+                "reset",
+                "--quiet",
+                "--hard",
+            ],
+        )
+        .await?;
+        Ok(())
     }
 
     async fn acquire_repo_lock(&self, repo: &Path) -> Result<RepoLock> {
@@ -160,14 +212,7 @@ impl Worktrees for GitWorktrees {
 
         let workspace =
             Workspace::create_in(&self.workspaces_dir()).context("failed to create workspace")?;
-        let checkout = workspace.checkout().to_string_lossy().to_string();
-        let added = self
-            .run_git(
-                Some(&repo),
-                &["worktree", "add", "--detach", &checkout, "FETCH_HEAD"],
-            )
-            .await;
-        if let Err(err) = added {
+        if let Err(err) = self.check_out_without_agent_config(&repo, &workspace).await {
             let _ = workspace.remove().await;
             return Err(err);
         }
@@ -185,9 +230,15 @@ impl Worktrees for GitWorktrees {
             .await
             .with_context(|| format!("failed to remove {}", workspace.root().display()))?;
         let _lock = self.acquire_repo_lock(repo).await?;
-        self.run_git(Some(repo), &["worktree", "prune"]).await
+        self.run_git(Some(repo), &["worktree", "prune"]).await?;
+        Ok(())
     }
 }
+
+/// Paths agent CLIs load from the checkout at startup (hooks, MCP servers,
+/// plugins). A PR could use them to run commands as Maid's user, so they're
+/// left out. No trailing slash, so a symlink matches too.
+const SPARSE_PATTERNS: [&str; 5] = ["/*", "!/.agents", "!/.claude", "!/.codex", "!/.mcp.json"];
 
 struct RepoLock {
     _file: File,
@@ -354,6 +405,51 @@ mod tests {
         let prepared = worktrees.prepare(&issue).await.unwrap();
 
         assert_eq!(read_checkout_file(&prepared), "hello\n");
+        worktrees.cleanup(prepared).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn checkout_leaves_out_committed_agent_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = source_repo(temp.path());
+        let hook = "touch pwned";
+        for config in [
+            ".agents/hooks.json",
+            ".codex/config.toml",
+            ".mcp.json",
+            "shared/claude/settings.json",
+        ] {
+            let path = source.join(config);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, hook).unwrap();
+        }
+        std::os::unix::fs::symlink("shared/claude", source.join(".claude")).unwrap();
+        run_git(&source, &["add", "-A"]);
+        run_git(&source, &["commit", "-m", "add agent hooks"]);
+        run_git(&source, &["update-ref", "refs/pull/46/head", "HEAD"]);
+        let head = CommitSha::parse(&run_git(&source, &["rev-parse", "HEAD"])).unwrap();
+
+        let worktrees = GitWorktrees::new(temp.path().join("git"), "token");
+        let pr = WorkTarget::PullRequest(PullRequest {
+            clone_url: source.to_string_lossy().to_string(),
+            head,
+            ..pr("o", "r")
+        });
+        let prepared = worktrees.prepare(&pr).await.unwrap();
+        let checkout = prepared.workspace().checkout();
+
+        for config in [".agents", ".claude", ".codex", ".mcp.json"] {
+            assert!(
+                std::fs::symlink_metadata(checkout.join(config)).is_err(),
+                "{config} is in the checkout"
+            );
+        }
+        assert_eq!(read_checkout_file(&prepared), "hello\n");
+        assert_eq!(
+            run_git(&checkout, &["show", "HEAD:.agents/hooks.json"]),
+            hook
+        );
+        assert_eq!(run_git(&checkout, &["status", "--porcelain"]), "");
         worktrees.cleanup(prepared).await.unwrap();
     }
 
