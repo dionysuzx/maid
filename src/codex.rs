@@ -77,7 +77,7 @@ impl Agent for CodexCli {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .with_context(|| format!("failed to start {}", self.bin))?;
+            .with_context(|| format!("failed to start {} under bwrap", self.bin))?;
 
         let mut stdin = child
             .stdin
@@ -286,7 +286,7 @@ enum CodexJsonItem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::write_script;
+    use crate::test_support::{tempdir, write_script};
     use tokio::time::timeout;
 
     #[test]
@@ -334,7 +334,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_finishes_when_child_leaves_stdout_open_after_exit() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempdir();
         let bin = temp.path().join("fake-codex");
         write_script(
             &bin,
@@ -373,7 +373,7 @@ exit 0
 
     #[tokio::test]
     async fn run_finishes_after_task_completion_when_wrapper_keeps_running() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempdir();
         let bin = temp.path().join("fake-codex");
         write_script(
             &bin,
@@ -410,7 +410,7 @@ sleep 5
 
     #[tokio::test]
     async fn run_waits_for_normal_exit_after_task_completion() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempdir();
         let bin = temp.path().join("fake-codex");
         write_script(
             &bin,

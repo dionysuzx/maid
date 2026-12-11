@@ -6,12 +6,15 @@ use std::{
 };
 use tokio::process::Command;
 
-/// Where one agent run works: `<root>/checkout` holds the code and
-/// `<root>/tmp` is the run's temp directory, so venvs and caches the agent
-/// creates stay out of the checkout and out of the shared `/tmp`.
+/// Where one agent run works: `<root>/checkout` holds the code, `<root>/tmp`
+/// is mounted on `/tmp`, and `<root>/shm` is mounted on `/dev/shm`. Scratch
+/// files stay in this workspace, including ones agents write to those
+/// hardcoded paths, and [`Self::remove`] deletes them with the run.
 ///
-/// Workspaces are created under one parent directory that holds nothing else,
-/// so removing that parent at startup clears runs a crash left behind.
+/// The root has to live outside `/tmp` and `/dev/shm`, because those mounts
+/// hide anything stored beneath them. Workspaces are created under one parent
+/// directory that holds nothing else, so removing that parent at startup
+/// clears runs a crash left behind.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Workspace {
     root: PathBuf,
@@ -34,6 +37,7 @@ impl Workspace {
         let workspace = Self::new(builder.tempdir_in(parent)?.keep());
         fs::create_dir(workspace.checkout())?;
         fs::create_dir(workspace.tmp())?;
+        fs::create_dir(workspace.shm())?;
         Ok(workspace)
     }
 
@@ -49,12 +53,33 @@ impl Workspace {
         self.root.join("tmp")
     }
 
-    /// A command for `program` that runs in the checkout and keeps its temp
-    /// files in this workspace.
+    pub fn shm(&self) -> PathBuf {
+        self.root.join("shm")
+    }
+
+    /// A command for `program` that runs in the checkout, with this workspace
+    /// mounted on `/tmp` and `/dev/shm`.
+    ///
+    /// The root bind is `--dev-bind` so device nodes such as `/dev/null` keep
+    /// working. Spawn fails if `bwrap` is missing, and the child fails if the
+    /// mounts cannot be set up; the agent never runs unsandboxed.
     pub fn command(&self, program: &str) -> Command {
         let tmp = self.tmp();
-        let mut command = Command::new(program);
-        command.current_dir(self.checkout());
+        let mut command = Command::new("bwrap");
+        command
+            .arg("--dev-bind")
+            .arg("/")
+            .arg("/")
+            .arg("--bind")
+            .arg(&tmp)
+            .arg("/tmp")
+            .arg("--bind")
+            .arg(self.shm())
+            .arg("/dev/shm")
+            .arg("--die-with-parent")
+            .arg("--")
+            .arg(program)
+            .current_dir(self.checkout());
         for var in ["TMPDIR", "TMP", "TEMP"] {
             command.env(var, &tmp);
         }
@@ -107,24 +132,80 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn command_runs_in_the_checkout_with_the_workspace_temp_dir() {
-        let parent = tempfile::tempdir().unwrap();
+    async fn command_keeps_scratch_files_in_the_workspace() {
+        let parent = crate::test_support::tempdir();
         let workspace = Workspace::create_in(parent.path()).unwrap();
+        let marker = workspace
+            .root()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let uid = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .unwrap()
+            .stdout;
+        let uid = String::from_utf8(uid).unwrap();
+        let uid = uid.trim();
+        let home = std::env::var("HOME").unwrap();
 
         let output = workspace
             .command("sh")
             .arg("-c")
-            .arg(r#"printf '%s %s %s %s' "$PWD" "$TMPDIR" "$TMP" "$TEMP""#)
+            .arg(format!(
+                r#"printf '%s\n' "$PWD" "$TMPDIR" "$TMP" "$TEMP" "$(id -u)" "$HOME"
+echo tmp > "/tmp/{marker}"
+echo shm > "/dev/shm/{marker}"
+echo ok > /dev/null"#
+            ))
             .output()
             .await
             .unwrap();
 
+        assert!(
+            output.status.success(),
+            "sandbox command failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let checkout = workspace.checkout().canonicalize().unwrap();
         let tmp = workspace.tmp();
-        let tmp = tmp.display();
         assert_eq!(
             String::from_utf8(output.stdout).unwrap(),
-            format!("{} {tmp} {tmp} {tmp}", checkout.display())
+            format!(
+                "{}\n{}\n{}\n{}\n{uid}\n{home}\n",
+                checkout.display(),
+                tmp.display(),
+                tmp.display(),
+                tmp.display(),
+            )
+        );
+        assert_eq!(fs::read_to_string(tmp.join(&marker)).unwrap(), "tmp\n");
+        assert_eq!(
+            fs::read_to_string(workspace.shm().join(&marker)).unwrap(),
+            "shm\n"
+        );
+        assert!(!Path::new("/tmp").join(&marker).exists());
+        assert!(!Path::new("/dev/shm").join(&marker).exists());
+
+        let root = workspace.root().to_path_buf();
+        workspace.remove().await.unwrap();
+        assert!(!root.exists());
+    }
+
+    #[tokio::test]
+    async fn command_fails_when_the_sandbox_cannot_mount() {
+        let parent = crate::test_support::tempdir();
+        let workspace = Workspace::create_in(parent.path()).unwrap();
+        fs::remove_dir(workspace.shm()).unwrap();
+
+        let output = workspace.command("true").output().await.unwrap();
+
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("bwrap"),
+            "sandbox failure should name bwrap, got {stderr}"
         );
     }
 

@@ -59,7 +59,7 @@ impl Agent for AntigravityCli {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .with_context(|| format!("failed to start {}", self.bin))?;
+            .with_context(|| format!("failed to start {} under bwrap", self.bin))?;
 
         let mut stdin = child
             .stdin
@@ -137,7 +137,7 @@ struct AntigravityResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::write_script;
+    use crate::test_support::{tempdir, write_script};
     use std::{fs, path::Path};
 
     fn fake_agy(dir: &Path, script: &str) -> String {
@@ -148,7 +148,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_sends_the_prompt_on_stdin_and_reads_the_result_event() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempdir();
         let bin = fake_agy(
             temp.path(),
             r#"#!/bin/sh
@@ -188,7 +188,7 @@ echo '{"event":"result","result":{"conversation_id":"conversation-1","status":"S
 
     #[tokio::test]
     async fn run_fails_with_the_error_antigravity_reports() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempdir();
         let bin = fake_agy(
             temp.path(),
             r#"#!/bin/sh
@@ -212,7 +212,7 @@ exit 1
 
     #[tokio::test]
     async fn run_fails_when_the_turn_does_not_succeed_despite_a_zero_exit() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempdir();
         let bin = fake_agy(
             temp.path(),
             r#"#!/bin/sh
@@ -235,7 +235,7 @@ echo '{"event":"result","result":{"conversation_id":"conversation-1","status":"C
 
     #[tokio::test]
     async fn run_fails_with_stderr_when_no_result_event_arrives() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempdir();
         let bin = fake_agy(
             temp.path(),
             r#"#!/bin/sh

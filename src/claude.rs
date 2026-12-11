@@ -55,7 +55,7 @@ impl Agent for ClaudeCli {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .with_context(|| format!("failed to start {}", self.bin))?;
+            .with_context(|| format!("failed to start {} under bwrap", self.bin))?;
 
         let mut stdin = child
             .stdin
@@ -101,7 +101,7 @@ struct ClaudeResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::write_script;
+    use crate::test_support::{tempdir, write_script};
     use std::{fs, path::Path};
 
     fn fake_claude(dir: &Path, script: &str) -> String {
@@ -112,7 +112,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_passes_the_prompt_on_stdin_and_reads_the_json_result() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempdir();
         let bin = fake_claude(
             temp.path(),
             r#"#!/bin/sh
@@ -148,7 +148,7 @@ printf '%s' '{"type":"result","subtype":"success","is_error":false,"result":"  r
 
     #[tokio::test]
     async fn run_fails_with_the_error_claude_reports() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempdir();
         let bin = fake_claude(
             temp.path(),
             r#"#!/bin/sh

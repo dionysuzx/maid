@@ -5,8 +5,9 @@ coding agents (Antigravity, Claude Code and Codex), posting every agent's reply 
 
 ## Setup
 
-Needs Rust, `git`, `just`, `nvim`, `gh` logged in as the bot account, and the
-agent CLIs (`agy`, `claude`, `codex`) logged in for non-interactive use.
+Needs Rust, `git`, `just`, `nvim`, bubblewrap (`apt install bubblewrap`), `gh`
+logged in as the bot account, and the agent CLIs (`agy`, `claude`, `codex`)
+logged in for non-interactive use.
 
 ```sh
 just init    # creates ~/.maid/config.toml
