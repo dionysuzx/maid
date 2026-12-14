@@ -68,3 +68,16 @@ class ReleaseTest(unittest.TestCase):
 
     def interrupt(self):
         raise KeyboardInterrupt
+
+    def test_recovery_retries_when_the_rollback_restart_itself_failed(self):
+        self.deploy(b"first")
+        def unavailable():
+            raise subprocess.CalledProcessError(1, "restart")
+
+        with self.assertRaises(subprocess.CalledProcessError):
+            reconcile(self.home, pin(b"next"),
+                      lambda _, target: target.write_bytes(b"next"), unavailable)
+        self.assertEqual(self.current.read_bytes(), b"first")
+        recover(self.home, self.activate)
+        recover(self.home, self.activate)
+        self.assertEqual(self.starts, [b"first", b"first"])

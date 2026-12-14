@@ -49,11 +49,13 @@ def recover(home, activate):
     # Restore before contacting GitHub, even if the pin is now unavailable.
     confirmed = home / "confirmed"
     current = home / "current"
-    if confirmed.is_symlink() and (
-        not current.is_symlink() or current.readlink() != confirmed.readlink()
-    ):
+    pending = home / "pending"
+    if not pending.exists():
+        return
+    if confirmed.is_symlink():
         select(current, confirmed.readlink())
         activate()
+    pending.unlink()
 
 
 def reconcile(home, pin, fetch, activate):
@@ -80,6 +82,8 @@ def reconcile(home, pin, fetch, activate):
             candidate.chmod(0o755)
             candidate.replace(binary)
 
+        pending = home / "pending"
+        pending.touch()
         select(current, binary)
         try:
             activate()
@@ -87,9 +91,11 @@ def reconcile(home, pin, fetch, activate):
         except Exception:
             if previous is None:
                 current.unlink()
+                pending.unlink()
             else:
                 recover(home, activate)
             raise
+        pending.unlink()
         print(f"Running Maid {commit}", flush=True)
 
 
