@@ -35,7 +35,7 @@ MAID_CONFIG_REF=main
 MAID_CONFIG_USER=reader
 ```
 
-Only the repository is required. The ref defaults to `main`. For a trusted
+Only the repository is required. The branch defaults to `main`. For a trusted
 test branch, set its name as the ref. The reader defaults to the active
 GitHub CLI account. Maid still uses `gh auth token` for the configured bot.
 Restart once after changing the source. Without these variables Maid reads

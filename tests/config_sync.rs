@@ -23,7 +23,7 @@ case "$1" in
     api)
         test "$GH_TOKEN" = reader-token || exit 1
         test "$6" = repos/owner/infra/contents/declarative-infra/config.toml || exit 1
-        test "${10}" = ref=feature/test || exit 1
+        test "${10}" = ref=refs/heads/feature/test || exit 1
         cat "$MAID_HOME/remote" ;;
     *) exit 1 ;;
 esac

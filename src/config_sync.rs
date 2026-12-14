@@ -33,7 +33,7 @@ impl Source {
                 "-H",
                 "Accept: application/vnd.github.raw+json",
                 "-f",
-                &format!("ref={}", self.reference),
+                &format!("ref=refs/heads/{}", self.reference),
             ])
             .kill_on_drop(true)
             .output(),
