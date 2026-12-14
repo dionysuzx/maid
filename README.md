@@ -9,9 +9,10 @@ Run Maid on Linux with Rust, `git`, `just`, `nvim`, `gh` logged in as the bot
 account, and the agent CLIs (`agy`, `claude`, `codex`) logged in for
 non-interactive use.
 
-Maid and its tests require Bubblewrap (`bwrap`) with `--tmp-overlay` support,
-user namespaces and unprivileged OverlayFS mounts. Tested with Bubblewrap
-0.11.1. Maid checks the mounts at startup and stops if they fail.
+Maid and its tests require Bubblewrap (`bwrap`) with `--overlay` support,
+user namespaces and unprivileged OverlayFS mounts. Use a disk-backed
+`/var/tmp` that supports OverlayFS upper directories. Tested with Bubblewrap
+0.11.1 and ext4. Maid checks storage and mounts before polling.
 
 ```sh
 just init    # creates ~/.maid/config.toml
@@ -52,15 +53,17 @@ require a restart. A push containing any of these changes is held in full.
 
 ## What survives a review
 
-Each agent runs in its own Bubblewrap process and mount namespaces. Even tools
-that ignore `TMPDIR` get private `/tmp`, `/var/tmp` and `/dev/shm`. The XDG cache
-lives in `/tmp/cache`. Writes to the home directory and bare Git repository
-use disposable overlays. These mounts use memory and swap while the run is
-active. Allow for all parallel agents when sizing concurrency.
+Each agent runs in its own Bubblewrap process and mount namespaces. Maid
+allocates a private directory under `/var/tmp/maid-scratch-<uid>` for each
+run. It backs the agent's `/tmp`, `/var/tmp`, XDG cache and writes to the home
+and bare Git overlays. OverlayFS requires this storage to live outside the
+directories it overlays, including the home directory. Only `/dev/shm`
+remains memory-backed among the agent's temporary directories.
 
-- When the agent exits or Maid dies, the kernel stops remaining helpers and
-  releases the mounts. Existing files in the host's temporary directories
-  are left alone.
+- When the agent exits, Bubblewrap stops its helpers and Maid deletes its
+  scratch directory. After a crash, the next startup removes abandoned
+  directories. File locks protect active runs from other Maid processes.
+  Allow enough free disk space for all simultaneous runs. Maid sets no quota.
 - Maid keeps the checkout and Codex result under `git_dir/runs` until it reads
   the answer. It removes leftover runs on startup and reuses `git_dir/repos`.
 - The active CLI's existing state directory stays writable for logins and

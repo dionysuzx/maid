@@ -1,4 +1,4 @@
-use crate::{agent::AgentKind, workspace::Workspace};
+use crate::{agent::AgentKind, scratch::Scratch, workspace::Workspace};
 use anyhow::{Context, Result, ensure};
 use std::{
     env,
@@ -17,6 +17,13 @@ pub struct AgentSandbox {
 }
 
 impl AgentSandbox {
+    /// Reclaim disk space before even the startup probe needs to allocate it.
+    pub async fn remove_abandoned_runs() -> Result<()> {
+        crate::scratch::reap()
+            .await
+            .context("failed to reclaim sandbox storage in /var/tmp")
+    }
+
     pub fn for_agent(kind: AgentKind) -> Result<Self> {
         let home = dirs::home_dir().context("cannot locate home for Bubblewrap")?;
         let state = match kind {
@@ -44,8 +51,9 @@ impl AgentSandbox {
     /// Exercise the actual mounts before Maid claims any GitHub work. Merely
     /// having bwrap installed doesn't mean this host allows user namespaces.
     pub async fn check(&self) -> Result<()> {
+        let scratch = Scratch::create().context("cannot allocate sandbox storage in /var/tmp")?;
         let output = self
-            .bubblewrap()
+            .bubblewrap(&scratch)
             .args(["--chdir", "/", "--", "/bin/true"])
             .output()
             .await
@@ -59,19 +67,27 @@ impl AgentSandbox {
         Ok(())
     }
 
-    fn bubblewrap(&self) -> Command {
+    fn bubblewrap(&self, scratch: &Scratch) -> Command {
+        let disk = scratch.path();
         let mut command = Command::new("bwrap");
         command
             .kill_on_drop(true)
             .args(["--die-with-parent", "--unshare-pid", "--unshare-ipc"])
             .args(["--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev"])
-            .args(["--tmpfs", "/tmp", "--tmpfs", "/var/tmp"])
+            .arg("--bind")
+            .arg(disk.join("tmp"))
+            .arg("/tmp")
+            .arg("--bind")
+            .arg(disk.join("var-tmp"))
+            .arg("/var/tmp")
             .args(["--dir", "/tmp/cache"])
             .env("XDG_CACHE_HOME", "/tmp/cache")
             .env("HOME", &self.home)
             .arg("--overlay-src")
             .arg(&self.home)
-            .arg("--tmp-overlay")
+            .arg("--overlay")
+            .arg(disk.join("home"))
+            .arg(disk.join("home-work"))
             .arg(&self.home)
             .arg("--bind-try")
             .arg(&self.state)
@@ -83,13 +99,16 @@ impl AgentSandbox {
     }
 
     pub fn command(&self, workspace: &Workspace, program: &str) -> Command {
-        let mut command = self.bubblewrap();
+        let mut command = self.bubblewrap(&workspace.scratch);
+        let disk = workspace.scratch.path();
         // Keep both sides of the linked worktree at their original absolute
         // paths. Git can write its index and refs without changing the cache.
         command
             .arg("--overlay-src")
             .arg(workspace.repo())
-            .arg("--tmp-overlay")
+            .arg("--overlay")
+            .arg(disk.join("repo"))
+            .arg(disk.join("repo-work"))
             .arg(workspace.repo())
             .arg("--bind")
             .arg(workspace.root())
@@ -221,6 +240,13 @@ mod tests {
             fs::read_to_string(workspace.root().join("result")).unwrap(),
             "answer\n"
         );
+        let disk = workspace.scratch.path().to_path_buf();
+        assert_eq!(
+            fs::read_to_string(disk.join("home/config")).unwrap(),
+            "private\n"
+        );
+        workspace.remove().await.unwrap();
+        assert!(!disk.exists());
     }
 
     #[tokio::test]
@@ -302,6 +328,11 @@ mod tests {
             fs::read_to_string(workspace.checkout().join("result")).unwrap(),
             "result\n"
         );
+        let disk = workspace.scratch.path().to_path_buf();
+        for dir in ["tmp", "var-tmp", "tmp/cache"] {
+            let file = disk.join(dir).join(workspace.root().file_name().unwrap());
+            assert_eq!(fs::read_to_string(file).unwrap(), "private\n");
+        }
         for dir in ["/tmp", "/var/tmp", "/dev/shm", "/tmp/cache"] {
             assert!(
                 !Path::new(dir)
@@ -309,5 +340,7 @@ mod tests {
                     .exists()
             );
         }
+        drop(workspace);
+        assert!(!disk.exists());
     }
 }

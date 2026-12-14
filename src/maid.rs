@@ -1621,7 +1621,7 @@ mod tests {
             Ok(Workspace::new(
                 self.worktree.clone(),
                 self.worktree.join("repo.git"),
-            ))
+            )?)
         }
 
         async fn cleanup(&self, _worktree: Workspace) -> Result<()> {
