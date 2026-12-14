@@ -1,0 +1,8 @@
+[Unit]
+Description=Reconcile the pinned Maid release
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.maid/deployment.env
+ExecStart=%h/.maid/update.py
+TimeoutStartSec=infinity

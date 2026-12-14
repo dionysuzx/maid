@@ -68,8 +68,9 @@ async fn main() -> Result<()> {
         "maid started"
     );
 
+    let managed = notify_ready()?;
     let poller_metrics = polling_metrics.clone();
-    let poller = async move {
+    let poller = async {
         loop {
             if updates.has_changed().unwrap_or(false) {
                 let next = updates.borrow_and_update().clone();
@@ -113,10 +114,23 @@ async fn main() -> Result<()> {
         () = shutdown_signal() => {}
         () = poller => {}
     }
+    if managed {
+        info!("waiting for active reviews before shutdown");
+        maid.drain().await;
+    }
     metrics_server.abort();
     let _ = metrics_server.await;
 
     Ok(())
+}
+
+// A managed upgrade commits only once the new daemon owns its resources.
+fn notify_ready() -> Result<bool> {
+    let Some(path) = std::env::var_os("NOTIFY_SOCKET") else {
+        return Ok(false);
+    };
+    std::os::unix::net::UnixDatagram::unbound()?.send_to(b"READY=1", path)?;
+    Ok(true)
 }
 
 type Worker = ConcurrentMaid<GitHubRestClient, GitWorktrees>;

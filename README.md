@@ -71,3 +71,54 @@ active. Allow for all parallel agents when sizing concurrency.
 Use a trusted account for Maid. Agents can still read host files, inherit
 environment variables, use the network and access host sockets. Bubblewrap
 here controls where files accumulate. It does not protect secrets from agents.
+
+## Pin the Linux daemon
+
+Each push to `main` builds one Linux x86-64 release tagged `build-<full commit>`.
+Pull requests run the build without publishing. Select a release by copying its
+`release` asset into the trusted config repo. This file pins both the source
+commit and the SHA-256 of the exact executable. Protect writes to this branch
+like access to the host.
+
+```sh
+# In the private config checkout, set TAG to the selected build-… tag.
+gh release download "$TAG" --repo dionysuzx/maid --pattern release \
+  --output declarative-infra/release --clobber
+git add declarative-infra/release
+git commit -m "Deploy $TAG"
+git push
+```
+
+The systemd user timer checks the pin once a minute. It verifies the binary
+before switching, lets running reviews drain, and waits for startup checks
+including the sandbox and metrics listener. If startup fails, the updater
+switches back to the previous binary and retries the pin on the next tick.
+Revert the pin commit to roll back. Older binaries stay in `~/.maid/releases`.
+Only builds with systemd readiness support can be pinned.
+
+Config and executable updates are independent. For a new TOML field, deploy
+the compatible build first. Remove the field before rolling back to an older
+build. Both versions need access to valid config at startup.
+
+### One-time installation
+
+Requires Python 3.11+, a systemd user manager, a recent GitHub CLI, and the
+default `~/.maid` layout. Commit the first pin before installing. From the Maid
+checkout, create `~/.maid/deployment.env` with the `MAID_CONFIG_*` settings above
+and a literal `PATH` containing the agent CLIs, gh and system binaries.
+Keep credentials in gh. Check that the old daemon is idle before stopping it.
+
+```sh
+install -Dm755 deploy/update.py ~/.maid/update.py
+install -Dm644 -t ~/.config/systemd/user deploy/maid*.service deploy/maid-update.timer
+systemctl --user daemon-reload
+just stop
+systemctl --user start maid-update.service
+systemctl --user enable maid.service
+systemctl --user enable --now maid-update.timer
+```
+
+Enable lingering for unattended startup. Use `just status`, `just logs` and
+`just update` to inspect the service or check the pin immediately. Stop the
+timer as well as the service during maintenance. To return to source builds,
+disable both units with `systemctl --user disable --now maid-update.timer maid.service`.

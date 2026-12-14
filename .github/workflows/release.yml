@@ -1,0 +1,56 @@
+name: Linux release
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo fmt --check
+      - run: python3 -B -m unittest discover -s deploy
+      # Mount tests require the deployment host’s Bubblewrap and OverlayFS.
+      - run: >-
+          cargo test --locked --lib --
+          --skip sandbox::tests:: --skip agent_can_use_git_without_changing_the_shared_repository
+          --skip antigravity::tests::run_ --skip claude::tests::run_ --skip codex::tests::run_ --skip codex::tests::closed_stdout_
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo build --release --locked
+      - run: |
+          cp target/release/maid maid-linux-x86_64
+          sha256sum maid-linux-x86_64 > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: |
+            maid-linux-x86_64
+            SHA256SUMS
+          if-no-files-found: error
+  publish:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-x86_64
+      - name: Publish the exact build and its private-repo pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum --check SHA256SUMS
+          tag="build-$GITHUB_SHA"
+          printf '%s %s\n' "$GITHUB_SHA" "$(cut -d' ' -f1 SHA256SUMS)" > release
+          gh release create "$tag" --target "$GITHUB_SHA" --title "Maid ${GITHUB_SHA:0:12}" \
+            --notes "Copy the release asset named release to declarative-infra/release to deploy." \
+            maid-linux-x86_64 SHA256SUMS release
