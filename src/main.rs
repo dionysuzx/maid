@@ -74,7 +74,7 @@ async fn main() -> Result<()> {
         loop {
             if updates.has_changed().unwrap_or(false) {
                 let next = updates.borrow_and_update().clone();
-                match replacement(next, &config, &worktrees, &poller_metrics).await {
+                match replacement(next, &config, &worktrees, &poller_metrics) {
                     Ok(Some((next, worker))) => {
                         info!("waiting for active reviews before applying config");
                         maid.drain().await;
@@ -142,7 +142,7 @@ async fn check_sandboxes(config: &Config) -> Result<()> {
     Ok(())
 }
 
-async fn replacement(
+fn replacement(
     next: Config,
     active: &Config,
     worktrees: &GitWorktrees,
@@ -158,7 +158,6 @@ async fn replacement(
             && next.github_token == active.github_token,
         "changing git_dir, metrics_bind_address or bot credentials requires a restart"
     );
-    check_sandboxes(&next).await?;
     let worker = build(&next, worktrees.clone(), metrics.clone())?;
     Ok(Some((next, worker)))
 }
