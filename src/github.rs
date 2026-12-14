@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, SecondsFormat, Utc};
 use reqwest::{Client, Method, StatusCode, Url, header::HeaderMap};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -53,10 +53,21 @@ pub struct GitHubNotificationWindow {
 
 impl GitHubNotificationWindow {
     pub fn hours(hours: u32) -> Result<Self> {
+        Self::hours_at(hours, Utc::now())
+    }
+
+    fn hours_at(hours: u32, now: DateTime<Utc>) -> Result<Self> {
         if hours == 0 {
             bail!("github_notification_window_hours must be at least 1");
         }
 
+        // GitHub's since parameter needs a four-digit RFC 3339 year.
+        if now
+            .checked_sub_signed(ChronoDuration::hours(i64::from(hours)))
+            .is_none_or(|since| since.year() < 0)
+        {
+            bail!("github_notification_window_hours exceeds the RFC 3339 date range");
+        }
         Ok(Self { hours })
     }
 
@@ -723,6 +734,11 @@ mod tests {
     #[test]
     fn validates_notification_window() {
         assert!(GitHubNotificationWindow::hours(0).is_err());
+        assert_eq!(GitHubNotificationWindow::hours(1).unwrap().as_hours(), 1);
+        let now = "0000-01-02T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        assert!(GitHubNotificationWindow::hours_at(24, now).is_ok());
+        assert!(GitHubNotificationWindow::hours_at(25, now).is_err());
+        assert!(GitHubNotificationWindow::hours(u32::MAX).is_err());
         assert_eq!(
             GitHubNotificationWindow::default().as_hours(),
             DEFAULT_GITHUB_NOTIFICATION_WINDOW_HOURS
