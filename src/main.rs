@@ -29,6 +29,7 @@ async fn main() -> Result<()> {
 
     let mut updates = config_sync::load().await?;
     let mut config = updates.borrow_and_update().clone();
+    AgentSandbox::remove_abandoned_runs().await?;
     check_sandboxes(&config).await?;
     let _daemon_lock = DaemonLock::acquire(config.daemon_pid_path.clone())?;
     let worktrees = GitWorktrees::new(config.git_dir.clone(), config.github_token.clone());

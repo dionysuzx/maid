@@ -217,13 +217,13 @@ impl Worktrees for GitWorktrees {
     }
 
     async fn cleanup(&self, workspace: Workspace) -> Result<()> {
-        let repo = workspace.repo();
+        let repo = workspace.repo().to_path_buf();
         workspace
             .remove()
             .await
-            .with_context(|| format!("failed to remove {}", workspace.root().display()))?;
-        let _lock = self.acquire_repo_lock(repo).await?;
-        self.run_git(Some(repo), &["worktree", "prune"]).await?;
+            .context("failed to remove workspace")?;
+        let _lock = self.acquire_repo_lock(&repo).await?;
+        self.run_git(Some(&repo), &["worktree", "prune"]).await?;
         Ok(())
     }
 }
@@ -384,7 +384,7 @@ mod tests {
         let first = worktrees.prepare(&pr).await.unwrap();
         let second = worktrees.prepare(&pr).await.unwrap();
 
-        assert_ne!(first, second);
+        assert_ne!(first.root(), second.root());
         assert_eq!(read_checkout_file(&first), "hello\n");
         assert_eq!(read_checkout_file(&second), "hello\n");
 
@@ -429,6 +429,8 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(output.stdout, b"change\n");
+        let scratch = workspace.scratch.path().to_path_buf();
+        assert!(scratch.join("repo/refs/heads/private-branch").is_file());
         assert_eq!(
             run_git(&workspace.checkout(), &["show", ":file.txt"]),
             "hello"
@@ -438,6 +440,7 @@ mod tests {
             ""
         );
         worktrees.cleanup(workspace).await.unwrap();
+        assert!(!scratch.exists());
     }
 
     #[tokio::test]

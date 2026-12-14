@@ -1,20 +1,30 @@
-use std::os::unix::fs::PermissionsExt;
+use crate::scratch::Scratch;
+use rustix::fs::{Mode, OFlags, open};
+use std::os::{
+    fd::{AsRawFd, OwnedFd},
+    unix::fs::PermissionsExt,
+};
 use std::{
     fs, io,
     path::{Path, PathBuf},
 };
 
-/// The host paths needed by a single agent. Only the run root (checkout
-/// and results) is disposable. Git points back to the shared bare repository.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// The checkout, results and scratch space belong to a single agent.
+/// The linked bare repository is shared across runs.
+#[derive(Debug)]
 pub struct Workspace {
     root: PathBuf,
     repo: PathBuf,
+    pub(crate) scratch: Scratch,
 }
 
 impl Workspace {
-    pub fn new(root: PathBuf, repo: PathBuf) -> Self {
-        Self { root, repo }
+    pub fn new(root: PathBuf, repo: PathBuf) -> io::Result<Self> {
+        Ok(Self {
+            root,
+            repo,
+            scratch: Scratch::create()?,
+        })
     }
 
     pub fn create_in(parent: &Path, repo: PathBuf) -> io::Result<Self> {
@@ -23,7 +33,9 @@ impl Workspace {
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(parent)?;
         fs::create_dir(dir.path().join("checkout"))?;
-        Ok(Self::new(dir.keep(), repo))
+        let workspace = Self::new(dir.path().to_path_buf(), repo)?;
+        let _ = dir.keep();
+        Ok(workspace)
     }
 
     #[cfg(test)]
@@ -45,39 +57,61 @@ impl Workspace {
         self.root.join("checkout")
     }
 
-    pub async fn remove(&self) -> io::Result<()> {
-        remove_dir(self.root.clone()).await
+    pub async fn remove(self) -> io::Result<()> {
+        tokio::task::spawn_blocking(move || {
+            drop(self.scratch);
+            remove_tree(&self.root)
+        })
+        .await?
     }
 }
 
 /// Removes `path` and everything under it, including read-only directories
 /// such as a Go module cache. A missing path counts as removed.
 pub async fn remove_dir(path: PathBuf) -> io::Result<()> {
-    tokio::task::spawn_blocking(move || match fs::remove_dir_all(&path) {
+    tokio::task::spawn_blocking(move || remove_tree(&path)).await?
+}
+
+pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-            make_dirs_writable(&path);
-            fs::remove_dir_all(&path)
+            make_dirs_writable(path);
+            fs::remove_dir_all(path)
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
-    })
-    .await?
+    }
 }
 
-/// Best effort: anything left read-only surfaces as the `remove_dir_all` error.
+// Anchor each step at an open directory so even paths longer than PATH_MAX
+// work. O_PATH opens mode-000 directories without following symlinks.
+fn writable_directory(path: &Path) -> io::Result<(OwnedFd, fs::ReadDir)> {
+    let fd = open(
+        path,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let anchor = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    fs::set_permissions(&anchor, fs::Permissions::from_mode(0o700))?;
+    Ok((fd, fs::read_dir(anchor)?))
+}
+
+/// Best effort. The subsequent remove_dir_all reports any remaining error.
 fn make_dirs_writable(path: &Path) {
-    let Ok(metadata) = fs::symlink_metadata(path) else {
+    let Ok(root) = writable_directory(path) else {
         return;
     };
-    if !metadata.is_dir() {
-        return;
-    }
-    let mut permissions = metadata.permissions();
-    permissions.set_mode(permissions.mode() | 0o700);
-    let _ = fs::set_permissions(path, permissions);
-    if let Ok(entries) = fs::read_dir(path) {
-        for entry in entries.flatten() {
-            make_dirs_writable(&entry.path());
+    let mut stack = vec![root];
+    while let Some((_, entries)) = stack.last_mut() {
+        let Some(entry) = entries.next() else {
+            stack.pop();
+            continue;
+        };
+        if let Ok(entry) = entry
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && let Ok(child) = writable_directory(&entry.path())
+        {
+            stack.push(child);
         }
     }
 }
@@ -93,7 +127,7 @@ mod tests {
         let first = Workspace::for_test(parent.path());
         let second = Workspace::for_test(parent.path());
 
-        assert_ne!(first, second);
+        assert_ne!(first.root(), second.root());
         assert_eq!(first.root().parent(), Some(parent.path()));
         let mode = fs::metadata(first.root()).unwrap().permissions().mode();
         assert_eq!(mode & 0o077, 0, "workspace root is {mode:o}");

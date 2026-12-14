@@ -256,6 +256,10 @@ mod tests {
     use crate::test_support::write_script;
     use tokio::time::timeout;
 
+    // Include disk-backed overlay setup and teardown under build load.
+    // Both stuck fixtures sleep for 60s so natural exit cannot pass the test.
+    const RUN_DEADLINE: Duration = Duration::from_secs(15);
+
     #[test]
     fn parses_codex_session_id_and_last_agent_message_from_json_events() {
         let mut events = CodexJsonEvents::default();
@@ -346,7 +350,7 @@ cat >/dev/null
 printf '%s\n' '{"type":"thread.started","thread_id":"session-1"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"json final"}}'
 printf '%s\n' 'file final' > "$output_path"
-(sleep 5) &
+(sleep 60) &
 exit 0
 "#,
         );
@@ -354,7 +358,7 @@ exit 0
         let codex = CodexCli::new(bin.display().to_string(), "test-model", "low");
 
         let run = timeout(
-            Duration::from_secs(3),
+            RUN_DEADLINE,
             codex.run(&Workspace::for_test(temp.path()), "test"),
         )
         .await
@@ -383,7 +387,7 @@ done
 
 cat >/dev/null
 python3 -c 'import sys; output_path = sys.argv[1]; print("{\"type\":\"thread.started\",\"thread_id\":\"session-1\"}"); print("{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"json final\"}}"); print("{\"type\":\"turn.completed\"}"); sys.stdout.flush(); open(output_path, "w").write("file final\n")' "$output_path"
-sleep 5
+sleep 60
 "#,
         );
 
@@ -391,7 +395,7 @@ sleep 5
             .with_exit_after_completion_timeout(Duration::from_millis(100));
 
         let run = timeout(
-            Duration::from_secs(6),
+            RUN_DEADLINE,
             codex.run(&Workspace::for_test(temp.path()), "test"),
         )
         .await
@@ -427,7 +431,7 @@ python3 -c 'import sys, time; output_path = sys.argv[1]; print("{\"type\":\"thre
             .with_exit_after_completion_timeout(Duration::from_secs(2));
 
         let run = timeout(
-            Duration::from_secs(3),
+            RUN_DEADLINE,
             codex.run(&Workspace::for_test(temp.path()), "test"),
         )
         .await
