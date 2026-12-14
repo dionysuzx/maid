@@ -1,11 +1,11 @@
 use crate::{
     agent::{Agent, AgentKind, AgentLabel, AgentRun},
+    sandbox::AgentSandbox,
     workspace::Workspace,
 };
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use serde::Deserialize;
-use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 
 /// Runs Claude Code in print mode without permission checks, matching Codex's
@@ -40,8 +40,8 @@ impl Agent for ClaudeCli {
     }
 
     async fn run(&self, workspace: &Workspace, prompt: &str) -> Result<AgentRun> {
-        let mut child = workspace
-            .command(&self.bin)
+        let mut child = AgentSandbox::for_agent(self.label.kind)?
+            .command(workspace, &self.bin)
             .arg("--print")
             .arg("--output-format")
             .arg("json")
@@ -50,12 +50,8 @@ impl Agent for ClaudeCli {
             .arg(&self.label.model)
             .arg("--effort")
             .arg(&self.label.effort)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
             .spawn()
-            .with_context(|| format!("failed to start {}", self.bin))?;
+            .with_context(|| format!("failed to start {} via bwrap", self.bin))?;
 
         let mut stdin = child
             .stdin
@@ -122,7 +118,7 @@ printf '%s' '{"type":"result","subtype":"success","is_error":false,"result":"  r
 "#,
         );
 
-        let workspace = Workspace::create_in(temp.path()).unwrap();
+        let workspace = Workspace::for_test(temp.path());
 
         let run = ClaudeCli::new(bin, "claude-opus-5-5", "high")
             .run(&workspace, "please review")
@@ -159,7 +155,7 @@ exit 1
         );
 
         let err = ClaudeCli::new(bin, "opus", "high")
-            .run(&Workspace::create_in(temp.path()).unwrap(), "p")
+            .run(&Workspace::for_test(temp.path()), "p")
             .await
             .unwrap_err();
 

@@ -1,11 +1,11 @@
 use crate::{
     agent::{Agent, AgentKind, AgentLabel, AgentRun},
+    sandbox::AgentSandbox,
     workspace::Workspace,
 };
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use serde::Deserialize;
-use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 
 /// Runs the Antigravity CLI (`agy`) headless without permission checks,
@@ -43,8 +43,8 @@ impl Agent for AntigravityCli {
     /// out of the process list, then closes stdin so `agy` exits after the
     /// turn.
     async fn run(&self, workspace: &Workspace, prompt: &str) -> Result<AgentRun> {
-        let mut child = workspace
-            .command(&self.bin)
+        let mut child = AgentSandbox::for_agent(self.label.kind)?
+            .command(workspace, &self.bin)
             .arg("--input-format")
             .arg("stream-json")
             .arg("--output-format")
@@ -54,12 +54,8 @@ impl Agent for AntigravityCli {
             .arg(&self.label.model)
             .arg("--effort")
             .arg(&self.label.effort)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
             .spawn()
-            .with_context(|| format!("failed to start {}", self.bin))?;
+            .with_context(|| format!("failed to start {} via bwrap", self.bin))?;
 
         let mut stdin = child
             .stdin
@@ -161,7 +157,7 @@ echo '{"event":"result","result":{"conversation_id":"conversation-1","status":"S
 "#,
         );
 
-        let workspace = Workspace::create_in(temp.path()).unwrap();
+        let workspace = Workspace::for_test(temp.path());
 
         let run = AntigravityCli::new(bin, "gemini-4-neon", "high")
             .run(&workspace, "please review\n\"carefully\"")
@@ -199,7 +195,7 @@ exit 1
         );
 
         let err = AntigravityCli::new(bin, "neon", "high")
-            .run(&Workspace::create_in(temp.path()).unwrap(), "p")
+            .run(&Workspace::for_test(temp.path()), "p")
             .await
             .unwrap_err();
 
@@ -223,7 +219,7 @@ echo '{"event":"result","result":{"conversation_id":"conversation-1","status":"C
         );
 
         let err = AntigravityCli::new(bin, "gemini-4-neon", "high")
-            .run(&Workspace::create_in(temp.path()).unwrap(), "p")
+            .run(&Workspace::for_test(temp.path()), "p")
             .await
             .unwrap_err();
 
@@ -246,7 +242,7 @@ exit 1
         );
 
         let err = AntigravityCli::new(bin, "gemini-4-neon", "high")
-            .run(&Workspace::create_in(temp.path()).unwrap(), "p")
+            .run(&Workspace::for_test(temp.path()), "p")
             .await
             .unwrap_err();
 

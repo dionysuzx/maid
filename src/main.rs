@@ -13,6 +13,7 @@ use maid::{
     observed_notification::FileObservedNotificationStore,
     polling_metrics::{PollingMetrics, PollingMetricsEndpoint},
     reviewed_head::FileReviewedHeadStore,
+    sandbox::AgentSandbox,
     task_limit::FileTaskStartRecorder,
     worktree::GitWorktrees,
 };
@@ -28,6 +29,7 @@ async fn main() -> Result<()> {
 
     let mut updates = config_sync::load().await?;
     let mut config = updates.borrow_and_update().clone();
+    check_sandboxes(&config).await?;
     let _daemon_lock = DaemonLock::acquire(config.daemon_pid_path.clone())?;
     let worktrees = GitWorktrees::new(config.git_dir.clone(), config.github_token.clone());
     let _git_dir_owner = worktrees.take_ownership().await?;
@@ -71,7 +73,7 @@ async fn main() -> Result<()> {
         loop {
             if updates.has_changed().unwrap_or(false) {
                 let next = updates.borrow_and_update().clone();
-                match replacement(next, &config, &worktrees, &poller_metrics) {
+                match replacement(next, &config, &worktrees, &poller_metrics).await {
                     Ok(Some((next, worker))) => {
                         info!("waiting for active reviews before applying config");
                         maid.drain().await;
@@ -119,7 +121,14 @@ async fn main() -> Result<()> {
 
 type Worker = ConcurrentMaid<GitHubRestClient, GitWorktrees>;
 
-fn replacement(
+async fn check_sandboxes(config: &Config) -> Result<()> {
+    for agent in &config.agents {
+        AgentSandbox::for_agent(agent.kind)?.check().await?;
+    }
+    Ok(())
+}
+
+async fn replacement(
     next: Config,
     active: &Config,
     worktrees: &GitWorktrees,
@@ -135,6 +144,7 @@ fn replacement(
             && next.github_token == active.github_token,
         "changing git_dir, metrics_bind_address or bot credentials requires a restart"
     );
+    check_sandboxes(&next).await?;
     let worker = build(&next, worktrees.clone(), metrics.clone())?;
     Ok(Some((next, worker)))
 }
