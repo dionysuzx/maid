@@ -1,0 +1,8 @@
+[Unit]
+Description=Check the Maid deployment pin
+[Timer]
+OnStartupSec=10s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+[Install]
+WantedBy=timers.target

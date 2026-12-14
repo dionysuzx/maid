@@ -1,0 +1,17 @@
+[Unit]
+Description=Maid review daemon
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+Environment=RUST_LOG=maid=info
+EnvironmentFile=%h/.maid/deployment.env
+ExecStart=%h/.maid/current
+Restart=on-failure
+RestartSec=30
+TimeoutStartSec=4min
+KillMode=mixed
+TimeoutStopSec=30min
+
+[Install]
+WantedBy=default.target

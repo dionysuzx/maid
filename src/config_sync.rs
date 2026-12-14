@@ -89,6 +89,8 @@ pub async fn load() -> Result<watch::Receiver<Config>> {
                 let raw = source.fetch().await?;
                 if raw != last {
                     let next = parse(raw.clone()).await?;
+                    // A transient mount failure must retry the same revision.
+                    crate::check_sandboxes(&next).await?;
                     tx.send_replace(next);
                     last = raw;
                 }

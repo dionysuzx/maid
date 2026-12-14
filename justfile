@@ -53,6 +53,9 @@ config:
 start:
     #!/usr/bin/env bash
     set -euo pipefail
+    if systemctl --user is-enabled --quiet maid.service 2>/dev/null; then
+        exec systemctl --user start maid.service
+    fi
 
     mkdir -p "{{maid_home}}"
     cargo build
@@ -82,6 +85,11 @@ dev:
     RUST_LOG="${RUST_LOG:-maid=info}" cargo run
 
 update:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if systemctl --user is-enabled --quiet maid.service 2>/dev/null; then
+        exec systemctl --user start maid-update.service
+    fi
     just stop
     git pull --ff-only origin main
     just start
@@ -91,6 +99,9 @@ restart: stop start
 logs:
     #!/usr/bin/env bash
     set -euo pipefail
+    if systemctl --user is-enabled --quiet maid.service 2>/dev/null; then
+        exec journalctl --user -u maid.service -u maid-update.service -f
+    fi
 
     mkdir -p "{{maid_home}}"
     touch "{{log_file}}"
@@ -99,6 +110,9 @@ logs:
 status:
     #!/usr/bin/env bash
     set -euo pipefail
+    if systemctl --user is-enabled --quiet maid.service 2>/dev/null; then
+        exec systemctl --user status maid.service --no-pager
+    fi
 
     is_maid_pid() {
         [[ "$1" =~ ^[0-9]+$ ]] || return 1
@@ -126,6 +140,9 @@ status:
 stop:
     #!/usr/bin/env bash
     set -euo pipefail
+    if systemctl --user is-enabled --quiet maid.service 2>/dev/null; then
+        exec systemctl --user stop maid.service
+    fi
 
     is_maid_pid() {
         [[ "$1" =~ ^[0-9]+$ ]] || return 1

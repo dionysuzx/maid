@@ -68,12 +68,14 @@ async fn main() -> Result<()> {
         "maid started"
     );
 
+    let managed = notify_ready()?;
     let poller_metrics = polling_metrics.clone();
-    let poller = async move {
-        loop {
+    let stopping = std::cell::Cell::new(false);
+    let poller = async {
+        while !stopping.get() {
             if updates.has_changed().unwrap_or(false) {
                 let next = updates.borrow_and_update().clone();
-                match replacement(next, &config, &worktrees, &poller_metrics).await {
+                match replacement(next, &config, &worktrees, &poller_metrics) {
                     Ok(Some((next, worker))) => {
                         info!("waiting for active reviews before applying config");
                         maid.drain().await;
@@ -107,16 +109,34 @@ async fn main() -> Result<()> {
                 Err(err) => error!(error = ?err, "poll failed"),
             }
         }
+        maid.drain().await;
     };
 
+    tokio::pin!(poller);
     tokio::select! {
-        () = shutdown_signal() => {}
-        () = poller => {}
+        () = shutdown_signal() => {
+            if managed {
+                // Finish admitting work before draining its reservations.
+                info!("waiting for the current poll and reviews before shutdown");
+                stopping.set(true);
+                poller.await;
+            }
+        }
+        () = &mut poller => {}
     }
     metrics_server.abort();
     let _ = metrics_server.await;
 
     Ok(())
+}
+
+// A managed upgrade commits only once the new daemon owns its resources.
+fn notify_ready() -> Result<bool> {
+    let Some(path) = std::env::var_os("NOTIFY_SOCKET") else {
+        return Ok(false);
+    };
+    std::os::unix::net::UnixDatagram::unbound()?.send_to(b"READY=1", path)?;
+    Ok(true)
 }
 
 type Worker = ConcurrentMaid<GitHubRestClient, GitWorktrees>;
@@ -128,7 +148,7 @@ async fn check_sandboxes(config: &Config) -> Result<()> {
     Ok(())
 }
 
-async fn replacement(
+fn replacement(
     next: Config,
     active: &Config,
     worktrees: &GitWorktrees,
@@ -144,7 +164,6 @@ async fn replacement(
             && next.github_token == active.github_token,
         "changing git_dir, metrics_bind_address or bot credentials requires a restart"
     );
-    check_sandboxes(&next).await?;
     let worker = build(&next, worktrees.clone(), metrics.clone())?;
     Ok(Some((next, worker)))
 }
