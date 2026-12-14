@@ -55,6 +55,24 @@ impl Config {
         let maid_home = maid_home()?;
         let config_path = maid_home.join("config.toml");
         let file = ConfigFile::read(&config_path)?;
+        Self::resolve(file, maid_home, &config_path, gh_token_for)
+    }
+
+    pub fn from_toml(input: &str) -> Result<Self> {
+        Self::resolve(
+            toml::from_str(input)?,
+            maid_home()?,
+            Path::new("declarative-infra/config.toml"),
+            gh_token_for,
+        )
+    }
+
+    fn resolve(
+        file: ConfigFile,
+        maid_home: PathBuf,
+        config_path: &Path,
+        token_for: impl FnOnce(&str) -> Result<String>,
+    ) -> Result<Self> {
         let bot_login = non_empty(file.bot_login).with_context(|| {
             format!(
                 "bot_login is required; run `just init` and fill out {}",
@@ -96,8 +114,10 @@ impl Config {
             .unwrap_or_else(|| maid_home.join("git"));
         let task_limit_per_24h = file.task_limit_per_24h;
         let max_concurrent_requests = file.max_concurrent_requests.unwrap_or(1);
-        if max_concurrent_requests == 0 {
-            bail!("max_concurrent_requests must be at least 1");
+        if !(1..=tokio::sync::Semaphore::MAX_PERMITS.min(u32::MAX as usize))
+            .contains(&max_concurrent_requests)
+        {
+            bail!("max_concurrent_requests must be at least 1 and fit the work queue");
         }
         let github_api_requests_per_hour = GitHubApiRequestRate::per_hour(
             file.github_api_requests_per_hour
@@ -115,7 +135,7 @@ impl Config {
             .map(|value| value.parse::<IpAddr>())
             .transpose()
             .context("github_api_ip must be an IPv4 or IPv6 address")?;
-        let github_token = gh_token_for(&bot_login)?;
+        let github_token = token_for(&bot_login)?;
         let metrics_bind_address = file
             .metrics_bind_address
             .as_deref()
@@ -151,6 +171,7 @@ impl Config {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ConfigFile {
     bot_login: Option<String>,
     master_accounts: Option<Vec<String>>,
@@ -171,6 +192,7 @@ struct ConfigFile {
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
 struct AgentFile {
     kind: AgentKind,
     bin: Option<String>,
@@ -179,6 +201,7 @@ struct AgentFile {
 }
 
 #[derive(Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
 struct PromptsFile {
     mention: Option<String>,
     pull_request_opened: Option<String>,
@@ -373,7 +396,7 @@ fn normalize_command(command: Option<String>, default: &str) -> Result<String> {
         .to_string())
 }
 
-fn gh_token_for(login: &str) -> Result<String> {
+pub fn gh_token_for(login: &str) -> Result<String> {
     let output = Command::new("gh")
         .args(["auth", "token", "--hostname", "github.com", "--user", login])
         .output()
@@ -403,6 +426,35 @@ fn gh_token_for(login: &str) -> Result<String> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn declarative_config_rejects_typos_and_invalid_capacity() {
+        let example =
+            include_str!("../config.example.toml").replace("max_concurrent_requests = 1", "");
+        let parse = |raw: &str| -> Result<Config> {
+            Config::resolve(
+                toml::from_str(raw)?,
+                "/tmp/maid".into(),
+                Path::new("config.toml"),
+                |_| Ok("token".into()),
+            )
+        };
+        let max = tokio::sync::Semaphore::MAX_PERMITS.min(u32::MAX as usize);
+        for limit in [1, max] {
+            assert_eq!(
+                parse(&format!("max_concurrent_requests = {limit}\n{example}"))
+                    .unwrap()
+                    .max_concurrent_requests,
+                limit
+            );
+        }
+        for limit in [0, max + 1] {
+            assert!(parse(&format!("max_concurrent_requests = {limit}\n{example}")).is_err());
+        }
+        assert!(parse(&format!("max_concurrent_request = 3\n{example}")).is_err());
+        assert!(parse(&format!("{example}\nmodle = 'typo'")).is_err());
+        assert!(parse(&example.replace("[prompts]", "[prompts]\nmentions = 'typo'")).is_err());
+    }
 
     #[test]
     fn reads_config_file_values() {

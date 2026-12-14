@@ -60,7 +60,8 @@ start:
     RUST_LOG="${RUST_LOG:-maid=info}" nohup setsid "{{maid_bin}}" </dev/null >>"{{log_file}}" 2>&1 &
     launcher_pid="$!"
 
-    for _ in {1..10}; do
+    for _ in {1..900}; do
+        kill -0 "$launcher_pid" 2>/dev/null || break
         if just status >/dev/null 2>&1; then
             pid="$(<"{{pid_file}}")"
             echo "maid is running with pid $pid"
@@ -83,7 +84,6 @@ dev:
 update:
     just stop
     git pull --ff-only origin main
-    just config
     just start
 
 restart: stop start

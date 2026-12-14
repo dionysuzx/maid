@@ -994,6 +994,16 @@ where
     G: GithubClient + Clone + 'static,
     R: Worktrees + Clone + 'static,
 {
+    /// Wait for every reservation to be released between polls.
+    pub async fn drain(&mut self) {
+        let _all_slots = self
+            .work
+            .slots
+            .acquire_many(self.work.max_concurrent_requests as u32)
+            .await
+            .expect("work queue stays open");
+    }
+
     pub async fn run_once(&self) -> Result<PollReport> {
         let pending_markers = self.maid.pending_handled_markers.pending()?;
 
@@ -2281,7 +2291,7 @@ mod tests {
         let codex = BlockingAgent::new();
         let entered = codex.entered.clone();
         let release = codex.release.clone();
-        let maid = maid(github.clone(), worktrees, codex).into_concurrent(1);
+        let mut maid = maid(github.clone(), worktrees, codex).into_concurrent(1);
 
         let report = maid.run_once().await.unwrap();
 
@@ -2297,8 +2307,10 @@ mod tests {
             "The agent is still running, so the response should not be posted yet"
         );
 
+        let mut drained = std::pin::pin!(maid.drain());
+        assert!(futures_util::FutureExt::now_or_never(&mut drained).is_none());
         release.notify_waiters();
-        wait_until(|| github.posts.lock().unwrap().len() == 1).await;
+        drained.await;
         assert_eq!(*github.posts.lock().unwrap(), vec![review_of(&pr())]);
     }
 
