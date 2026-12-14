@@ -12,6 +12,7 @@ use maid::{
     observed_notification::FileObservedNotificationStore,
     polling_metrics::{PollingMetrics, PollingMetricsEndpoint},
     reviewed_head::FileReviewedHeadStore,
+    sandbox::AgentSandbox,
     task_limit::FileTaskStartRecorder,
     worktree::GitWorktrees,
 };
@@ -26,6 +27,9 @@ async fn main() -> Result<()> {
         .init();
 
     let config = Config::from_env()?;
+    for agent in &config.agents {
+        AgentSandbox::for_agent(agent.kind)?.check().await?;
+    }
     let _daemon_lock = DaemonLock::acquire(config.daemon_pid_path.clone())?;
     let worktrees = GitWorktrees::new(config.git_dir.clone(), config.github_token.clone());
     let _git_dir_owner = worktrees.take_ownership().await?;

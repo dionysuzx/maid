@@ -1,6 +1,6 @@
 use crate::{
     domain::{WorkTarget, validate_repo_name_part},
-    maid::{PreparedWorktree, Worktrees},
+    maid::Worktrees,
     workspace::{self, Workspace},
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -42,7 +42,7 @@ impl GitWorktrees {
     }
 
     /// Holds every run's workspace and nothing else, so its owner can delete
-    /// it whole. Kept short so socket paths under a workspace's `tmp` fit.
+    /// it whole.
     fn workspaces_dir(&self) -> PathBuf {
         self.root.join("runs")
     }
@@ -109,15 +109,11 @@ impl GitWorktrees {
     /// Checks out `FETCH_HEAD` without agent config (see [`SPARSE_PATTERNS`]).
     /// Git marks those paths skip-worktree, so `git status` stays clean and
     /// agents can still read them with `git show`.
-    async fn check_out_without_agent_config(
-        &self,
-        repo: &Path,
-        workspace: &Workspace,
-    ) -> Result<()> {
+    async fn check_out_without_agent_config(&self, workspace: &Workspace) -> Result<()> {
         let checkout = workspace.checkout();
         let checkout_arg = checkout.to_string_lossy();
         self.run_git(
-            Some(repo),
+            Some(workspace.repo()),
             &[
                 "worktree",
                 "add",
@@ -184,7 +180,7 @@ impl GitWorktrees {
 
 #[async_trait]
 impl Worktrees for GitWorktrees {
-    async fn prepare(&self, target: &WorkTarget) -> Result<PreparedWorktree> {
+    async fn prepare(&self, target: &WorkTarget) -> Result<Workspace> {
         let repo = self.repo_dir(target)?;
         let _lock = self.acquire_repo_lock(&repo).await?;
         tokio::fs::create_dir_all(
@@ -210,21 +206,18 @@ impl Worktrees for GitWorktrees {
             .await
             .with_context(|| format!("failed to fetch {}", target.html_url()))?;
 
-        let workspace =
-            Workspace::create_in(&self.workspaces_dir()).context("failed to create workspace")?;
-        if let Err(err) = self.check_out_without_agent_config(&repo, &workspace).await {
+        let workspace = Workspace::create_in(&self.workspaces_dir(), repo)
+            .context("failed to create workspace")?;
+        if let Err(err) = self.check_out_without_agent_config(&workspace).await {
             let _ = workspace.remove().await;
             return Err(err);
         }
 
-        Ok(PreparedWorktree::git_worktree(repo, workspace))
+        Ok(workspace)
     }
 
-    async fn cleanup(&self, worktree: PreparedWorktree) -> Result<()> {
-        let repo = worktree
-            .repo()
-            .ok_or_else(|| anyhow!("worktree has no git repository path"))?;
-        let workspace = worktree.workspace();
+    async fn cleanup(&self, workspace: Workspace) -> Result<()> {
+        let repo = workspace.repo();
         workspace
             .remove()
             .await
@@ -275,7 +268,11 @@ fn absolute_root(root: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{CommitSha, Issue, PullRequest};
+    use crate::{
+        agent::AgentKind,
+        domain::{CommitSha, Issue, PullRequest},
+        sandbox::AgentSandbox,
+    };
     use std::process::Command as StdCommand;
 
     fn pr(owner: &str, repo: &str) -> PullRequest {
@@ -340,8 +337,8 @@ mod tests {
         source
     }
 
-    fn read_checkout_file(worktree: &PreparedWorktree) -> String {
-        std::fs::read_to_string(worktree.workspace().checkout().join("file.txt")).unwrap()
+    fn read_checkout_file(worktree: &Workspace) -> String {
+        std::fs::read_to_string(worktree.checkout().join("file.txt")).unwrap()
     }
 
     #[test]
@@ -387,13 +384,12 @@ mod tests {
         let first = worktrees.prepare(&pr).await.unwrap();
         let second = worktrees.prepare(&pr).await.unwrap();
 
-        assert_ne!(first.workspace(), second.workspace());
-        assert!(first.workspace().tmp().is_dir());
+        assert_ne!(first, second);
         assert_eq!(read_checkout_file(&first), "hello\n");
         assert_eq!(read_checkout_file(&second), "hello\n");
 
-        let first_root = first.workspace().root().to_path_buf();
-        let second_root = second.workspace().root().to_path_buf();
+        let first_root = first.root().to_path_buf();
+        let second_root = second.root().to_path_buf();
         worktrees.cleanup(first).await.unwrap();
         worktrees.cleanup(second).await.unwrap();
 
@@ -401,6 +397,47 @@ mod tests {
         assert!(!second_root.exists());
         let repo = worktrees.repo_dir(&pr).unwrap();
         assert_eq!(run_git(&repo, &["worktree", "list"]).lines().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn agent_can_use_git_without_changing_the_shared_repository() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let source = source_repo(temp.path());
+        let worktrees = GitWorktrees::new(temp.path().join("git"), "token");
+        let target = WorkTarget::Issue(Issue {
+            clone_url: source.to_string_lossy().to_string(),
+            ..issue("o", "r")
+        });
+        let workspace = worktrees.prepare(&target).await.unwrap();
+        let output = AgentSandbox::for_agent(AgentKind::Codex)
+            .unwrap()
+            .command(&workspace, "sh")
+            .arg("-ec")
+            .arg(
+                "git branch private-branch
+                 echo change > file.txt
+                 git add file.txt
+                 git show :file.txt",
+            )
+            .output()
+            .await
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"change\n");
+        assert_eq!(
+            run_git(&workspace.checkout(), &["show", ":file.txt"]),
+            "hello"
+        );
+        assert_eq!(
+            run_git(workspace.repo(), &["branch", "--list", "private-branch"]),
+            ""
+        );
+        worktrees.cleanup(workspace).await.unwrap();
     }
 
     #[tokio::test]
@@ -452,7 +489,7 @@ mod tests {
             ..pr("o", "r")
         });
         let prepared = worktrees.prepare(&pr).await.unwrap();
-        let checkout = prepared.workspace().checkout();
+        let checkout = prepared.checkout();
 
         for config in [
             ".agent",
@@ -491,7 +528,7 @@ mod tests {
 
         let _owner = worktrees.take_ownership().await.unwrap();
 
-        assert!(!leftover.workspace().root().exists());
+        assert!(!leftover.root().exists());
         let next = worktrees.prepare(&issue).await.unwrap();
         assert_eq!(read_checkout_file(&next), "hello\n");
         worktrees.cleanup(next).await.unwrap();
