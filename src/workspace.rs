@@ -1,5 +1,9 @@
 use crate::scratch::Scratch;
-use std::os::unix::fs::PermissionsExt;
+use rustix::fs::{Mode, OFlags, open};
+use std::os::{
+    fd::{AsRawFd, OwnedFd},
+    unix::fs::PermissionsExt,
+};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -79,20 +83,35 @@ pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Best effort: anything left read-only surfaces as the `remove_dir_all` error.
+// Anchor each step at an open directory so even paths longer than PATH_MAX
+// work. O_PATH opens mode-000 directories without following symlinks.
+fn writable_directory(path: &Path) -> io::Result<(OwnedFd, fs::ReadDir)> {
+    let fd = open(
+        path,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let anchor = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    fs::set_permissions(&anchor, fs::Permissions::from_mode(0o700))?;
+    Ok((fd, fs::read_dir(anchor)?))
+}
+
+/// Best effort. The subsequent remove_dir_all reports any remaining error.
 fn make_dirs_writable(path: &Path) {
-    let Ok(metadata) = fs::symlink_metadata(path) else {
+    let Ok(root) = writable_directory(path) else {
         return;
     };
-    if !metadata.is_dir() {
-        return;
-    }
-    let mut permissions = metadata.permissions();
-    permissions.set_mode(permissions.mode() | 0o700);
-    let _ = fs::set_permissions(path, permissions);
-    if let Ok(entries) = fs::read_dir(path) {
-        for entry in entries.flatten() {
-            make_dirs_writable(&entry.path());
+    let mut stack = vec![root];
+    while let Some((_, entries)) = stack.last_mut() {
+        let Some(entry) = entries.next() else {
+            stack.pop();
+            continue;
+        };
+        if let Ok(entry) = entry
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && let Ok(child) = writable_directory(&entry.path())
+        {
+            stack.push(child);
         }
     }
 }

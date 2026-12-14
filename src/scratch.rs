@@ -103,17 +103,22 @@ fn reap_in(parent: &Path) -> io::Result<()> {
             continue;
         }
         let path = entry.path();
-        let lock = match File::open(&path) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            result => result?,
-        };
-        match lock.try_lock() {
-            Ok(()) => remove_tree(&path)?,
-            Err(TryLockError::WouldBlock) => continue,
-            Err(TryLockError::Error(err)) => return Err(err),
+        if let Err(err) = reap_run(&path)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            warn!(path = %path.display(), error = ?err, "could not reclaim abandoned sandbox");
         }
     }
     Ok(())
+}
+
+fn reap_run(path: &Path) -> io::Result<()> {
+    let lock = File::open(path)?;
+    match lock.try_lock() {
+        Ok(()) => remove_tree(path),
+        Err(TryLockError::WouldBlock) => Ok(()),
+        Err(TryLockError::Error(err)) => Err(err),
+    }
 }
 
 #[cfg(test)]
@@ -140,6 +145,31 @@ mod tests {
     }
 
     #[test]
+    fn restart_removes_read_only_trees_beyond_the_host_path_limit() {
+        let pool = tempfile::tempdir().unwrap();
+        let stale = pool.path().join("run-deep");
+        fs::create_dir(&stale).unwrap();
+        let status = std::process::Command::new("python3")
+            .current_dir(&stale)
+            .arg("-c")
+            .arg(
+                r#"
+import os
+for _ in range(21):
+    os.mkdir("x" * 200)
+    os.chdir("x" * 200)
+open("file", "w").close()
+os.chmod(".", 0)
+"#,
+            )
+            .status()
+            .unwrap();
+        assert!(status.success());
+        reap_in(pool.path()).unwrap();
+        assert!(!stale.exists());
+    }
+
+    #[test]
     fn restart_reclaims_only_abandoned_runs() {
         let temp = tempfile::tempdir().unwrap();
         let parent = temp.path();
@@ -150,13 +180,22 @@ mod tests {
         fs::set_permissions(&work, fs::Permissions::from_mode(0o000)).unwrap();
         let unrelated = parent.join("other");
         fs::create_dir(&unrelated).unwrap();
+        fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o555)).unwrap();
         symlink(&unrelated, parent.join("run-link")).unwrap();
+        symlink(&unrelated, stale.join("nested-link")).unwrap();
+        // An unreadable run must not block startup or other cleanups.
+        let blocked = parent.join("run-blocked");
+        fs::create_dir(&blocked).unwrap();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
 
         reap_in(parent).unwrap();
+        if blocked.exists() {
+            fs::set_permissions(blocked, fs::Permissions::from_mode(0o700)).unwrap();
+        }
 
         assert!(!stale.exists());
         assert!(live.path().join("tmp").exists());
-        assert!(unrelated.is_dir());
+        assert_eq!(unrelated.metadata().unwrap().mode() & 0o777, 0o555);
         assert!(parent.join("run-link").is_symlink());
     }
 }
