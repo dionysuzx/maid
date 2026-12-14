@@ -1,12 +1,9 @@
 use crate::scratch::Scratch;
-use rustix::fs::{Mode, OFlags, open};
-use std::os::{
-    fd::{AsRawFd, OwnedFd},
-    unix::fs::PermissionsExt,
-};
 use std::{
     fs, io,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
 };
 
 /// The checkout, results and scratch space belong to a single agent.
@@ -72,48 +69,49 @@ pub async fn remove_dir(path: PathBuf) -> io::Result<()> {
     tokio::task::spawn_blocking(move || remove_tree(&path)).await?
 }
 
+// GNU rm and find can walk deeper than the daemon's open-file limit.
+// Only run on retired trees, after the agent and its helpers have stopped.
 pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
-    match fs::remove_dir_all(path) {
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-            make_dirs_writable(path);
-            fs::remove_dir_all(path)
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
+    // Require a named tree. In particular, never run a permission pass on
+    // "/", "." or "..". Rebuilding the last component strips trailing slashes
+    // so even a symlink written as "link/" is handled as a link.
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let path = std::path::absolute(path.with_file_name(name))?;
+    match path.symlink_metadata() {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+        Ok(meta) if meta.is_symlink() => return fs::remove_file(path),
+        Ok(meta) if !meta.is_dir() => return Err(io::ErrorKind::NotADirectory.into()),
+        Ok(_) => {}
     }
-}
 
-// Anchor each step at an open directory so even paths longer than PATH_MAX
-// work. O_PATH opens mode-000 directories without following symlinks.
-fn writable_directory(path: &Path) -> io::Result<(OwnedFd, fs::ReadDir)> {
-    let fd = open(
-        path,
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    let anchor = format!("/proc/self/fd/{}", fd.as_raw_fd());
-    fs::set_permissions(&anchor, fs::Permissions::from_mode(0o700))?;
-    Ok((fd, fs::read_dir(anchor)?))
-}
-
-/// Best effort. The subsequent remove_dir_all reports any remaining error.
-fn make_dirs_writable(path: &Path) {
-    let Ok(root) = writable_directory(path) else {
-        return;
-    };
-    let mut stack = vec![root];
-    while let Some((_, entries)) = stack.last_mut() {
-        let Some(entry) = entries.next() else {
-            stack.pop();
-            continue;
-        };
-        if let Ok(entry) = entry
-            && entry.file_type().is_ok_and(|kind| kind.is_dir())
-            && let Ok(child) = writable_directory(&entry.path())
-        {
-            stack.push(child);
-        }
+    let mut rm = Command::new("/usr/bin/rm");
+    rm.env_clear()
+        .args(["-rf", "--one-file-system", "--"])
+        .arg(&path);
+    if rm.stderr(Stdio::null()).status()?.success() {
+        return Ok(());
     }
+
+    // Repair only directories left behind (e.g. mode-000 OverlayFS work
+    // directories). -execdir passes a short relative name even beyond PATH_MAX.
+    let status = Command::new("/usr/bin/find")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .arg("-P")
+        .arg(&path)
+        .args(["-xdev", "-type", "d", "!", "-perm", "-0700"])
+        .args(["-execdir", "/usr/bin/chmod", "u+rwx", "--", "{}", ";"])
+        .status()?;
+    // find can exit successfully even when an individual chmod failed.
+    let retry = rm.stderr(Stdio::inherit()).status()?;
+    if !retry.success() {
+        return Err(io::Error::other(format!(
+            "failed to remove {} (find: {status}, rm: {retry})",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -146,6 +144,42 @@ mod tests {
         workspace.remove().await.unwrap();
 
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn cleanup_never_changes_link_targets_or_deletes_regular_file_roots() {
+        let parent = tempfile::tempdir().unwrap();
+        let keep = parent.path().join("keep");
+        fs::create_dir(&keep).unwrap();
+        let file = keep.join("file");
+        fs::write(&file, "kept").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o400)).unwrap();
+        fs::set_permissions(&keep, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let link = parent.path().join("link");
+        std::os::unix::fs::symlink(&keep, &link).unwrap();
+        remove_tree(&link.join("")).unwrap();
+        assert!(!link.is_symlink());
+        assert!(remove_tree(&file).is_err());
+
+        let root = parent.path().join("-run with spaces");
+        let child = root.join("-weird {} $name");
+        fs::create_dir_all(&child).unwrap();
+        std::os::unix::fs::symlink(&keep, child.join("link")).unwrap();
+        fs::hard_link(&file, child.join("hardlink")).unwrap();
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o000)).unwrap();
+        remove_tree(&root).unwrap();
+
+        assert!(!root.exists());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "kept");
+        assert_eq!(
+            fs::metadata(file).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+        assert_eq!(
+            fs::metadata(keep).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
     }
 
     #[tokio::test]

@@ -145,7 +145,19 @@ mod tests {
     }
 
     #[test]
-    fn restart_removes_read_only_trees_beyond_the_host_path_limit() {
+    fn restart_removes_trees_deeper_than_the_file_and_path_limits() {
+        // Constrain this test alone, leaving the parallel test runner untouched.
+        if std::env::var_os("MAID_LOW_FD_TEST").is_none() {
+            let status = std::process::Command::new("prlimit")
+                .args(["--nofile=64:64", "--"])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("MAID_LOW_FD_TEST", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
         let pool = tempfile::tempdir().unwrap();
         let stale = pool.path().join("run-deep");
         fs::create_dir(&stale).unwrap();
@@ -155,11 +167,14 @@ mod tests {
             .arg(
                 r#"
 import os
-for _ in range(21):
-    os.mkdir("x" * 200)
-    os.chdir("x" * 200)
+for _ in range(1100):
+    os.mkdir("deep")
+    os.chdir("deep")
 open("file", "w").close()
-os.chmod(".", 0)
+for i in range(1100):
+    os.chdir("..")
+    if i % 100 == 0:
+        os.chmod("deep", 0)
 "#,
             )
             .status()

@@ -14,6 +14,9 @@ user namespaces and unprivileged OverlayFS mounts. Use a disk-backed
 `/var/tmp` that supports OverlayFS upper directories. Tested with Bubblewrap
 0.11.1 and ext4. Maid checks storage and mounts before polling.
 
+Cleanup uses GNU `rm`, GNU `find` and `chmod` from `/usr/bin`. The depth
+regression test also uses `prlimit` from util-linux.
+
 ```sh
 just init    # creates ~/.maid/config.toml
 just config  # edit it; config.example.toml documents every option
