@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 import unittest
 
-from update import reconcile
+from update import reconcile, recover
 
 
 def pin(data):
@@ -53,3 +53,18 @@ class ReleaseTest(unittest.TestCase):
             self.deploy(b"broken")
         self.assertEqual(self.current.read_bytes(), b"first")
         self.assertEqual(self.starts, [b"first", b"broken", b"first"])
+
+    def test_interrupted_upgrade_recovers_offline_before_checking_pin(self):
+        self.deploy(b"first")
+        with self.assertRaises(KeyboardInterrupt):
+            reconcile(self.home, pin(b"next"),
+                      lambda _, target: target.write_bytes(b"next"),
+                      self.interrupt)
+        self.assertEqual(self.current.read_bytes(), b"next")
+        recover(self.home, self.activate)
+        recover(self.home, self.activate)
+        self.assertEqual(self.current.read_bytes(), b"first")
+        self.assertEqual(self.starts, [b"first", b"first"])
+
+    def interrupt(self):
+        raise KeyboardInterrupt

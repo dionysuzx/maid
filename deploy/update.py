@@ -37,13 +37,33 @@ def restart():
     subprocess.run(["systemctl", "--user", "restart", "maid.service"], check=True)
 
 
+def select(link, binary):
+    with tempfile.TemporaryDirectory(dir=link.parent) as stage:
+        replacement = Path(stage) / "link"
+        replacement.symlink_to(binary)
+        replacement.replace(link)
+
+
+def recover(home, activate):
+    # An interruption can leave current pointing at an unconfirmed binary.
+    # Restore before contacting GitHub, even if the pin is now unavailable.
+    confirmed = home / "confirmed"
+    current = home / "current"
+    if confirmed.is_symlink() and (
+        not current.is_symlink() or current.readlink() != confirmed.readlink()
+    ):
+        select(current, confirmed.readlink())
+        activate()
+
+
 def reconcile(home, pin, fetch, activate):
     match = re.fullmatch(r"([0-9a-f]{40}) ([0-9a-f]{64})\n?", pin)
     if not match:
         raise ValueError("expected a full commit and SHA-256 digest")
     commit, digest = match.groups()
     current = home / "current"
-    previous = current.readlink() if current.is_symlink() else None
+    confirmed = home / "confirmed"
+    previous = confirmed.readlink() if confirmed.is_symlink() else None
     releases = home / "releases"
     releases.mkdir(exist_ok=True)
     binary = releases / f"{commit}-{digest}"
@@ -60,23 +80,20 @@ def reconcile(home, pin, fetch, activate):
             candidate.chmod(0o755)
             candidate.replace(binary)
 
-        def select(path):
-            link = Path(stage) / "link"
-            link.symlink_to(path)
-            link.replace(current)
-
-        select(binary)
+        select(current, binary)
         try:
             activate()
+            select(confirmed, binary)
         except Exception:
             if previous is None:
                 current.unlink()
             else:
-                select(previous)
-                activate()
+                recover(home, activate)
             raise
         print(f"Running Maid {commit}", flush=True)
 
 
 if __name__ == "__main__":
-    reconcile(Path.home() / ".maid", desired_pin(), download, restart)
+    home = Path.home() / ".maid"
+    recover(home, restart)
+    reconcile(home, desired_pin(), download, restart)
