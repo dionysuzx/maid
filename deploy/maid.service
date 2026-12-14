@@ -11,7 +11,7 @@ Restart=on-failure
 RestartSec=30
 TimeoutStartSec=4min
 KillMode=mixed
-TimeoutStopSec=infinity
+TimeoutStopSec=30min
 
 [Install]
 WantedBy=default.target

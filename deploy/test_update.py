@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 import unittest
 
-from update import reconcile, recover
+from update import reconcile, recover, update
 
 
 def pin(data):
@@ -81,3 +81,17 @@ class ReleaseTest(unittest.TestCase):
         recover(self.home, self.activate)
         recover(self.home, self.activate)
         self.assertEqual(self.starts, [b"first", b"first"])
+
+    def test_new_pin_can_repair_an_unstartable_rollback(self):
+        self.deploy(b"first")
+        (self.home / "pending").touch()
+
+        def start():
+            if self.current.read_bytes() == b"first":
+                raise subprocess.CalledProcessError(1, "restart")
+            self.activate()
+
+        update(self.home, lambda: pin(b"fixed"),
+               lambda _, target: target.write_bytes(b"fixed"), start)
+        self.assertEqual(self.starts, [b"first", b"fixed"])
+        self.assertFalse((self.home / "pending").exists())

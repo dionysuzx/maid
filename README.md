@@ -90,7 +90,8 @@ git push
 ```
 
 The systemd user timer checks the pin once a minute. It verifies the binary
-before switching, lets running reviews drain, and waits for startup checks
+before switching, gives the current poll and reviews up to 30 minutes to finish,
+and waits for startup checks
 including the sandbox and metrics listener. If startup fails, the updater
 switches back to the previous binary and retries the pin on the next tick.
 Revert the pin commit to roll back. Older binaries stay in `~/.maid/releases`.

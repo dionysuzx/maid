@@ -70,8 +70,9 @@ async fn main() -> Result<()> {
 
     let managed = notify_ready()?;
     let poller_metrics = polling_metrics.clone();
+    let stopping = std::cell::Cell::new(false);
     let poller = async {
-        loop {
+        while !stopping.get() {
             if updates.has_changed().unwrap_or(false) {
                 let next = updates.borrow_and_update().clone();
                 match replacement(next, &config, &worktrees, &poller_metrics) {
@@ -108,15 +109,20 @@ async fn main() -> Result<()> {
                 Err(err) => error!(error = ?err, "poll failed"),
             }
         }
+        maid.drain().await;
     };
 
+    tokio::pin!(poller);
     tokio::select! {
-        () = shutdown_signal() => {}
-        () = poller => {}
-    }
-    if managed {
-        info!("waiting for active reviews before shutdown");
-        maid.drain().await;
+        () = shutdown_signal() => {
+            if managed {
+                // Finish admitting work before draining its reservations.
+                info!("waiting for the current poll and reviews before shutdown");
+                stopping.set(true);
+                poller.await;
+            }
+        }
+        () = &mut poller => {}
     }
     metrics_server.abort();
     let _ = metrics_server.await;

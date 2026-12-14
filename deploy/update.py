@@ -99,7 +99,14 @@ def reconcile(home, pin, fetch, activate):
         print(f"Running Maid {commit}", flush=True)
 
 
+def update(home, read_pin, fetch, activate):
+    try:
+        recover(home, activate)
+    except subprocess.CalledProcessError as err:
+        # A newer build may be the only one compatible with the current config.
+        print(f"Recovery failed ({err}), checking for a replacement", flush=True)
+    reconcile(home, read_pin(), fetch, activate)
+
+
 if __name__ == "__main__":
-    home = Path.home() / ".maid"
-    recover(home, restart)
-    reconcile(home, desired_pin(), download, restart)
+    update(Path.home() / ".maid", desired_pin, download, restart)
