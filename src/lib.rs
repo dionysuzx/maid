@@ -15,6 +15,7 @@ pub mod mention_thread;
 pub mod observed_notification;
 pub mod polling_metrics;
 pub mod reviewed_head;
+pub mod sandbox;
 pub mod task_limit;
 #[cfg(test)]
 mod test_support;

@@ -1,17 +1,18 @@
 use crate::{
     agent::{Agent, AgentKind, AgentLabel, AgentRun},
+    sandbox::AgentSandbox,
     workspace::Workspace,
 };
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use serde::Deserialize;
-use std::{process::Stdio, sync::Arc, time::Duration};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex, watch};
+use std::{path::PathBuf, time::Duration};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
+use tokio::process::Child;
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tracing::{info, warn};
 
-const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const CODEX_EXIT_AFTER_COMPLETION_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
@@ -52,9 +53,9 @@ impl Agent for CodexCli {
     }
 
     async fn run(&self, workspace: &Workspace, prompt: &str) -> Result<AgentRun> {
-        let output_path = workspace.tmp().join("codex-last-message.md");
+        let output_path = workspace.root().join("codex-last-message.md");
 
-        let mut command = workspace.command(&self.bin);
+        let mut command = AgentSandbox::for_agent(self.label.kind)?.command(workspace, &self.bin);
         command.arg("--ask-for-approval").arg("never");
         command.arg("--model").arg(&self.label.model);
         command.arg("--config").arg(codex_config_string(
@@ -72,12 +73,8 @@ impl Agent for CodexCli {
             .arg("--output-last-message")
             .arg(&output_path)
             .arg("-")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
             .spawn()
-            .with_context(|| format!("failed to start {}", self.bin))?;
+            .with_context(|| format!("failed to start {} via bwrap", self.bin))?;
 
         let mut stdin = child
             .stdin
@@ -93,78 +90,15 @@ impl Agent for CodexCli {
             .stdout
             .take()
             .ok_or_else(|| anyhow!("failed to open Codex stdout"))?;
-        let mut stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| anyhow!("failed to open Codex stderr"))?;
-        let mut stderr_task = tokio::spawn(async move {
-            let mut stderr_bytes = Vec::new();
-            stderr.read_to_end(&mut stderr_bytes).await?;
-            Ok::<_, std::io::Error>(stderr_bytes)
-        });
+        let (completed_tx, completed_rx) = oneshot::channel();
+        let (json, ()) = tokio::try_join!(
+            read_codex_stdout(stdout, completed_tx, workspace.checkout()),
+            wait_for_exit(child, completed_rx, self.exit_after_completion_timeout)
+        )?;
 
-        let events = Arc::new(Mutex::new(CodexJsonEvents::default()));
-        let (completed_tx, mut completed_rx) = watch::channel(false);
-        let mut stdout_task = tokio::spawn(read_codex_stdout(
-            stdout,
-            events.clone(),
-            completed_tx,
-            workspace.checkout().display().to_string(),
-        ));
-        let status = tokio::select! {
-            status = child.wait() => Some(status.context("Codex failed to run")?),
-            completed = async {
-                completed_rx
-                    .wait_for(|completed| *completed)
-                    .await
-                    .map(|_| ())
-            } => {
-                completed.context("Codex completion channel closed")?;
-                match timeout(self.exit_after_completion_timeout, child.wait()).await {
-                    Ok(status) => Some(status.context("Codex failed to run")?),
-                    Err(_) => {
-                        warn!("Codex process did not exit after task completion; terminating wrapper");
-                        child
-                            .start_kill()
-                            .context("failed to terminate completed Codex process")?;
-                        let _ = timeout(self.exit_after_completion_timeout, child.wait()).await;
-                        None
-                    }
-                }
-            }
-        };
-        match timeout(PIPE_DRAIN_TIMEOUT, &mut stdout_task).await {
-            Ok(result) => result.context("failed to join Codex stdout reader")??,
-            Err(_) => {
-                stdout_task.abort();
-                warn!("Codex stdout did not close after process exit; using captured events");
-            }
-        }
-        let stderr = match timeout(PIPE_DRAIN_TIMEOUT, &mut stderr_task).await {
-            Ok(result) => result
-                .context("failed to join Codex stderr reader")?
-                .context("failed to read Codex stderr")?,
-            Err(_) => {
-                stderr_task.abort();
-                warn!("Codex stderr did not close after process exit");
-                Vec::new()
-            }
-        };
-        if let Some(status) = status
-            && !status.success()
-        {
-            return Err(anyhow!(
-                "Codex exited with {}: {}",
-                status,
-                String::from_utf8_lossy(&stderr).trim()
-            ));
-        }
-
-        let json = events.lock().await.clone();
         let response = match tokio::fs::read_to_string(&output_path).await {
             Ok(response) if !response.trim().is_empty() => response,
-            Err(_) => json.last_message.unwrap_or_default(),
-            Ok(_) => json.last_message.unwrap_or_default(),
+            _ => json.last_message.unwrap_or_default(),
         };
         let response = response.trim().to_string();
         if response.is_empty() {
@@ -178,31 +112,64 @@ impl Agent for CodexCli {
     }
 }
 
+/// Give Codex a chance to finish writing its result after the completion
+/// event. On timeout, dropping the wait future kills Bubblewrap and its PID
+/// namespace, so even an inherited stdout pipe reaches EOF.
+async fn wait_for_exit(
+    child: Child,
+    completed: oneshot::Receiver<()>,
+    grace: Duration,
+) -> Result<()> {
+    let mut exit = std::pin::pin!(child.wait_with_output());
+    let output = tokio::select! {
+        output = &mut exit => output,
+        Ok(()) = completed => match timeout(grace, exit).await {
+            Ok(output) => output,
+            Err(_) => {
+                warn!("Codex did not exit after completion; terminating wrapper");
+                return Ok(());
+            }
+        }
+    }
+    .context("Codex failed to run")?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "Codex exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
 async fn read_codex_stdout(
     stdout: impl AsyncRead + Unpin,
-    events: Arc<Mutex<CodexJsonEvents>>,
-    completed: watch::Sender<bool>,
-    worktree: String,
-) -> Result<()> {
+    completed: oneshot::Sender<()>,
+    worktree: PathBuf,
+) -> Result<CodexJsonEvents> {
+    let mut completed = Some(completed);
+    let mut events = CodexJsonEvents::default();
     let mut lines = BufReader::new(stdout).lines();
     while let Some(line) = lines
         .next_line()
         .await
         .context("failed to read Codex stdout")?
     {
-        let observed = events.lock().await.observe_line(&line);
-        if observed.completed {
-            let _ = completed.send(true);
+        let observed = events.observe_line(&line);
+        if observed.completed
+            && let Some(sender) = completed.take()
+        {
+            let _ = sender.send(());
         }
         if let Some(session_id) = observed.session_id {
             info!(
-                worktree,
+                worktree = %worktree.display(),
                 codex_session_id = %session_id,
                 "codex session started"
             );
         }
     }
-    Ok(())
+    Ok(events)
 }
 
 fn codex_config_string(key: &str, value: &str) -> String {
@@ -333,6 +300,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closed_stdout_without_completion_still_checks_exit_and_uses_json_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("fake-codex");
+        write_script(
+            &bin,
+            r#"#!/bin/sh
+cat >/dev/null
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"json final"}}'
+exec 1>&-
+sleep 0.05
+case "$*" in
+    *invalid-model*) echo "invalid model" >&2; exit 1 ;;
+esac
+"#,
+        );
+        let run = |model| CodexCli::new(bin.display().to_string(), model, "low");
+        let workspace = Workspace::for_test(temp.path());
+        let result = run("test-model").run(&workspace, "test").await.unwrap();
+        assert_eq!(result.response, "json final");
+        let err = run("invalid-model")
+            .run(&workspace, "test")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid model"), "{err}");
+    }
+
+    #[tokio::test]
     async fn run_finishes_when_child_leaves_stdout_open_after_exit() {
         let temp = tempfile::tempdir().unwrap();
         let bin = temp.path().join("fake-codex");
@@ -361,7 +355,7 @@ exit 0
 
         let run = timeout(
             Duration::from_secs(3),
-            codex.run(&Workspace::create_in(temp.path()).unwrap(), "test"),
+            codex.run(&Workspace::for_test(temp.path()), "test"),
         )
         .await
         .expect("Codex run should not wait for inherited stdout forever")
@@ -398,7 +392,7 @@ sleep 5
 
         let run = timeout(
             Duration::from_secs(6),
-            codex.run(&Workspace::create_in(temp.path()).unwrap(), "test"),
+            codex.run(&Workspace::for_test(temp.path()), "test"),
         )
         .await
         .expect("Codex run should not wait forever after task completion")
@@ -434,7 +428,7 @@ python3 -c 'import sys, time; output_path = sys.argv[1]; print("{\"type\":\"thre
 
         let run = timeout(
             Duration::from_secs(3),
-            codex.run(&Workspace::create_in(temp.path()).unwrap(), "test"),
+            codex.run(&Workspace::for_test(temp.path()), "test"),
         )
         .await
         .expect("Codex run should wait for ordinary graceful exit after completion")

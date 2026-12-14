@@ -26,7 +26,6 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::future::join_all;
 use std::{
     collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
     sync::Arc,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -61,38 +60,8 @@ pub trait GithubClient: Send + Sync {
 
 #[async_trait]
 pub trait Worktrees: Send + Sync {
-    async fn prepare(&self, target: &WorkTarget) -> Result<PreparedWorktree>;
-    async fn cleanup(&self, worktree: PreparedWorktree) -> Result<()>;
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PreparedWorktree {
-    workspace: Workspace,
-    repo: Option<PathBuf>,
-}
-
-impl PreparedWorktree {
-    pub fn new(workspace: Workspace) -> Self {
-        Self {
-            workspace,
-            repo: None,
-        }
-    }
-
-    pub fn git_worktree(repo: impl Into<PathBuf>, workspace: Workspace) -> Self {
-        Self {
-            workspace,
-            repo: Some(repo.into()),
-        }
-    }
-
-    pub fn workspace(&self) -> &Workspace {
-        &self.workspace
-    }
-
-    pub fn repo(&self) -> Option<&Path> {
-        self.repo.as_deref()
-    }
+    async fn prepare(&self, target: &WorkTarget) -> Result<Workspace>;
+    async fn cleanup(&self, worktree: Workspace) -> Result<()>;
 }
 
 #[derive(Clone)]
@@ -972,7 +941,7 @@ where
     ) -> Result<AgentRun> {
         let label = agent.label();
         let worktree = self.worktrees.prepare(target).await?;
-        let run = agent.run(worktree.workspace(), prompt).await;
+        let run = agent.run(&worktree, prompt).await;
         if let Err(err) = self.worktrees.cleanup(worktree).await {
             warn!(error = ?err, "failed to clean up worktree; startup removes leftovers");
         }
@@ -1417,6 +1386,7 @@ mod tests {
     use anyhow::{Result, anyhow};
     use chrono::{DateTime, Duration as ChronoDuration, Utc};
     use std::collections::HashMap;
+    use std::path::PathBuf;
     use std::sync::{Arc, Mutex as StdMutex};
     use std::time::Duration;
     use tokio::sync::{Barrier, Notify};
@@ -1633,15 +1603,18 @@ mod tests {
 
     #[async_trait]
     impl Worktrees for FakeWorktrees {
-        async fn prepare(&self, target: &WorkTarget) -> Result<PreparedWorktree> {
+        async fn prepare(&self, target: &WorkTarget) -> Result<Workspace> {
             self.calls.lock().unwrap().push(target.repo_key());
             if let Some(message) = self.error.lock().unwrap().take() {
                 return Err(anyhow!(message));
             }
-            Ok(PreparedWorktree::new(Workspace::new(self.worktree.clone())))
+            Ok(Workspace::new(
+                self.worktree.clone(),
+                self.worktree.join("repo.git"),
+            ))
         }
 
-        async fn cleanup(&self, _worktree: PreparedWorktree) -> Result<()> {
+        async fn cleanup(&self, _worktree: Workspace) -> Result<()> {
             Ok(())
         }
     }
