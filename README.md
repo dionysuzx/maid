@@ -1,3 +1,11 @@
+<!--
+Agents: keep this file under 35 lines. It says what Maid is, how to start it and
+where to look next. It has been cut back many times, so don't grow it again.
+Put new detail where it belongs instead:
+  config options      -> config.example.toml
+  deployment, systemd -> deploy/README.md
+  how and why it works -> comments beside the code
+-->
 ![Maid banner](assets/maid-banner-v2.jpg)
 
 Maid is a GitHub bot that reviews pull requests and answers mentions with local
@@ -5,17 +13,10 @@ coding agents (Antigravity, Claude Code and Codex), posting every agent's reply 
 
 ## Setup
 
-Run Maid on Linux with Rust, `git`, `just`, `nvim`, `gh` logged in as the bot
-account, and the agent CLIs (`agy`, `claude`, `codex`) logged in for
-non-interactive use.
-
-Maid and its tests require Bubblewrap (`bwrap`) with `--overlay` support,
-user namespaces and unprivileged OverlayFS mounts. Use a disk-backed
-`/var/tmp` that supports OverlayFS upper directories. Tested with Bubblewrap
-0.11.1 and ext4. Maid checks storage and mounts before polling.
-
-Cleanup uses GNU `rm`, GNU `find` and `chmod` from `/usr/bin`. The depth
-regression test also uses `prlimit` from util-linux.
+Needs Linux with Rust, `git`, `just`, `nvim`, `gh` logged in as the bot account,
+and the agent CLIs (`agy`, `claude`, `codex`) logged in for non-interactive use.
+Agents run in Bubblewrap (`bwrap` with `--overlay`), which needs user namespaces
+and a disk-backed `/var/tmp`.
 
 ```sh
 just init    # creates ~/.maid/config.toml
@@ -23,109 +24,7 @@ just config  # edit it; config.example.toml documents every option
 just start   # then: just status, just logs, just stop
 ```
 
-## Deploy configuration from GitHub
+The sandbox clears away files agents leave behind. It does not hide secrets:
+agents can read host files and use the network, so use an account you trust them with.
 
-In a trusted repository, commit your TOML as `declarative-infra/config.toml`.
-Start with [config.example.toml](config.example.toml) or copy your existing
-`~/.maid/config.toml`. Keep credentials out of Git. Anyone who can push to the
-selected branch can run commands on the host through agent settings.
-
-Set the source once in the Maid checkout's ignored `.env` for `just`, or export
-the same variables when launching the binary directly.
-
-```sh
-MAID_CONFIG_REPO=owner/private-infra
-MAID_CONFIG_REF=main
-MAID_CONFIG_USER=reader
-```
-
-Only the repository is required. The branch defaults to `main`. For a trusted
-test branch, set its name as the ref. The reader defaults to the active
-GitHub CLI account. Maid still uses `gh auth token` for the configured bot.
-Restart once after changing the source. Without these variables Maid reads
-the local TOML at startup.
-
-Maid fetches the file on startup and every minute via the GitHub Contents API.
-Startup requires a readable, valid file. During operation a failed fetch or
-invalid change leaves the running configuration in place. Maid applies changes
-between polls after active reviews finish. Check `just logs` for
-`applied GitHub config`. Revert the config commit to roll back.
-
-Changes to the bot identity or credentials, Git directory, or metrics listener
-require a restart. A push containing any of these changes is held in full.
-
-## What survives a review
-
-Each agent runs in its own Bubblewrap process and mount namespaces. Maid
-allocates a private directory under `/var/tmp/maid-scratch-<uid>` for each
-run. It backs the agent's `/tmp`, `/var/tmp`, XDG cache and writes to the home
-and bare Git overlays. OverlayFS requires this storage to live outside the
-directories it overlays, including the home directory. Only `/dev/shm`
-remains memory-backed among the agent's temporary directories.
-
-- When the agent exits, Bubblewrap stops its helpers and Maid deletes its
-  scratch directory. After a crash, the next startup removes abandoned
-  directories. File locks protect active runs from other Maid processes.
-  Allow enough free disk space for all simultaneous runs. Maid sets no quota.
-- Maid keeps the checkout and Codex result under `git_dir/runs` until it reads
-  the answer. It removes leftover runs on startup and reuses `git_dir/repos`.
-- The active CLI's existing state directory stays writable for logins and
-  session history. These are `~/.gemini`, `~/.claude` and `~/.codex` respectively
-  for Antigravity, Claude and Codex. Use dedicated absolute directories for
-  `CLAUDE_CONFIG_DIR` or `CODEX_HOME` if overriding the defaults.
-
-Use a trusted account for Maid. Agents can still read host files, inherit
-environment variables, use the network and access host sockets. Bubblewrap
-here controls where files accumulate. It does not protect secrets from agents.
-
-## Pin the Linux daemon
-
-Each push to `main` builds one Linux x86-64 release tagged `build-<full commit>`.
-Pull requests run the build without publishing. Select a release by copying its
-`release` asset into the trusted config repo. This file pins both the source
-commit and the SHA-256 of the exact executable. Protect writes to this branch
-like access to the host.
-
-```sh
-# In the private config checkout, set TAG to the selected build-… tag.
-gh release download "$TAG" --repo dionysuzx/maid --pattern release \
-  --output declarative-infra/release --clobber
-git add declarative-infra/release
-git commit -m "Deploy $TAG"
-git push
-```
-
-The systemd user timer checks the pin once a minute. It verifies the binary
-before switching, gives the current poll and reviews up to 30 minutes to finish,
-and waits for startup checks
-including the sandbox and metrics listener. If startup fails, the updater
-switches back to the previous binary and retries the pin on the next tick.
-Revert the pin commit to roll back. Older binaries stay in `~/.maid/releases`.
-Only builds with systemd readiness support can be pinned.
-
-Config and executable updates are independent. For a new TOML field, deploy
-the compatible build first. Remove the field before rolling back to an older
-build. Both versions need access to valid config at startup.
-
-### One-time installation
-
-Requires Python 3.11+, a systemd user manager, a recent GitHub CLI, and the
-default `~/.maid` layout. Commit the first pin before installing. From the Maid
-checkout, create `~/.maid/deployment.env` with the `MAID_CONFIG_*` settings above
-and a literal `PATH` containing the agent CLIs, gh and system binaries.
-Keep credentials in gh. Check that the old daemon is idle before stopping it.
-
-```sh
-install -Dm755 deploy/update.py ~/.maid/update.py
-install -Dm644 -t ~/.config/systemd/user deploy/maid*.service deploy/maid-update.timer
-systemctl --user daemon-reload
-just stop
-systemctl --user start maid-update.service
-systemctl --user enable maid.service
-systemctl --user enable --now maid-update.timer
-```
-
-Enable lingering for unattended startup. Use `just status`, `just logs` and
-`just update` to inspect the service or check the pin immediately. Stop the
-timer as well as the service during maintenance. To return to source builds,
-disable both units with `systemctl --user disable --now maid-update.timer maid.service`.
+To load config from GitHub or run pinned releases under systemd, see [deploy](deploy/README.md).
