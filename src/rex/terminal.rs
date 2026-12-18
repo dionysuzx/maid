@@ -123,7 +123,9 @@ async fn forward_input(
             let lock = File::open("/proc/self")?;
             lock.try_lock().context("Tab already retiring")?;
             *claimed = Some(lock);
-            write_all(outer, b"\x1b]7501;state=idle:app=maid:id=maid-review\x07").await?;
+            // The lock protects the tab. Retire only our review record
+            // so Rex keeps the native CLI's status and icon on first input.
+            write_all(outer, b"\x1b]7501;state=clear:id=maid-review\x07").await?;
         }
         write_all(inner, &buf[..n]).await?;
     }

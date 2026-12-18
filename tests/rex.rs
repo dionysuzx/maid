@@ -87,7 +87,7 @@ impl Server {
         session["windows"].as_array().cloned().unwrap_or_default()
     }
 
-    fn status(&self, block: &str) -> String {
+    fn status_records(&self, block: &str) -> Vec<Value> {
         let status: Value = serde_json::from_str(&self.cli(&[
             "block",
             "call",
@@ -98,7 +98,11 @@ impl Server {
             "program_status",
         ]))
         .unwrap();
-        let records = status["records"].as_array().unwrap();
+        status["records"].as_array().cloned().unwrap_or_default()
+    }
+
+    fn status(&self, block: &str) -> String {
+        let records = self.status_records(block);
         let maid = records
             .iter()
             .find(|r| r["id"] == "maid-review" && r["app"] == "maid")
@@ -456,7 +460,11 @@ if [ -t 0 ]; then
     test "$(cat prompt)" = review
     test "$(cat /tmp/state)" = saved
     printf '%s\n' "$@" > args
-    printf '\033]7501;state=idle:app=claude-code\007'
+    case "$0" in
+        *codex) app=codex ;;
+        *claude) app=claude-code ;;
+    esac
+    printf '\033]7501;state=idle:app=%s\007' "$app"
     echo native-ready
     touch ready
     IFS= read -r text
@@ -528,7 +536,10 @@ async fn native_codex_keeps_the_checkout_and_first_input_protects_it_from_cleanu
     let (checkout, block) = resumed(&server, AgentKind::Codex, 2).await;
     server.cli(&["send", "-s", "maid", "-b", &block, "f"]);
     sleep(Duration::from_secs(2)).await;
-    assert_eq!(server.status(&block), "idle");
+    let records = server.status_records(&block);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["app"], "codex");
+    assert_eq!(records[0]["state"], "idle");
     server.cli(&["send", "-s", "maid", "-b", &block, "ollow up\r"]);
     timeout(Duration::from_secs(3), async {
         while !checkout.join("typed").exists() {
@@ -553,6 +564,40 @@ async fn native_codex_keeps_the_checkout_and_first_input_protects_it_from_cleanu
     server.cli(&["send", "-s", "maid", "-b", &block, "exit\r"]);
     server.wait_for_tabs(0).await;
     assert!(!checkout.parent().unwrap().exists());
+}
+
+#[tokio::test]
+#[ignore = "requires the Rex CLI and Bubblewrap with OverlayFS"]
+async fn scrolling_preserves_the_native_claude_status() {
+    let server = Server::start().await;
+    let (checkout, block) = resumed(&server, AgentKind::Claude, 60).await;
+    let before = server.status_records(&block);
+    let native = before.iter().find(|r| r["app"] == "claude-code").unwrap();
+    // A mouse wheel event delivered to the agent as SGR mouse input.
+    let wheel = "\x1b[<64;12;8M";
+    server.cli(&["send", "-s", "maid", "-b", &block, wheel]);
+    timeout(Duration::from_secs(3), async {
+        while server
+            .status_records(&block)
+            .iter()
+            .any(|r| r["id"] == "maid-review")
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(server.status_records(&block), std::slice::from_ref(native));
+    server.cli(&["send", "-s", "maid", "-b", &block, "\r"]);
+    timeout(Duration::from_secs(3), async {
+        while fs::read_to_string(checkout.join("typed")).unwrap_or_default() != wheel {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    server.cli(&["send", "-s", "maid", "-b", &block, "exit\r"]);
+    server.wait_for_tabs(0).await;
 }
 
 #[tokio::test]
