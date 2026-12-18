@@ -1,11 +1,8 @@
 mod config_sync;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use maid::{
-    agent::{Agent, AgentKind, AgentPanel},
-    antigravity::AntigravityCli,
-    claude::ClaudeCli,
-    codex::CodexCli,
-    config::{AgentConfig, Config},
+    agent::{AgentPanel, local_agent},
+    config::Config,
     daemon_lock::DaemonLock,
     github::GitHubRestClient,
     handled_marker::FilePendingHandledMarkerStore,
@@ -13,16 +10,26 @@ use maid::{
     observed_notification::FileObservedNotificationStore,
     polling_metrics::{PollingMetrics, PollingMetricsEndpoint},
     reviewed_head::FileReviewedHeadStore,
+    rex::{self, Rex},
     sandbox::AgentSandbox,
     task_limit::FileTaskStartRecorder,
     worktree::GitWorktrees,
 };
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
+fn main() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == "--rex-worker") {
+        let socket = args.next().context("missing Rex worker socket")?;
+        return rex::worker(socket.into());
+    }
+    daemon()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn daemon() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
         .init();
@@ -143,6 +150,9 @@ fn notify_ready() -> Result<bool> {
 type Worker = ConcurrentMaid<GitHubRestClient, GitWorktrees>;
 
 async fn check_sandboxes(config: &Config) -> Result<()> {
+    if let Some(settings) = &config.rex {
+        Rex::new(settings.clone())?.check().await?;
+    }
     for agent in &config.agents {
         AgentSandbox::for_agent(agent.kind)?.check().await?;
     }
@@ -174,6 +184,11 @@ fn build(
     worktrees: GitWorktrees,
     polling_metrics: PollingMetrics,
 ) -> Result<Worker> {
+    let rex = config.rex.clone().map(Rex::new).transpose()?;
+    let agents = config.agents.iter().map(|agent| match &rex {
+        Some(rex) => rex.agent(agent),
+        None => local_agent(agent),
+    });
     let maid = Maid::new(
         GitHubRestClient::with_options(
             config.github_token.clone(),
@@ -182,7 +197,7 @@ fn build(
             config.github_notification_window,
         ),
         worktrees,
-        AgentPanel::new(config.agents.iter().map(agent).collect())?,
+        AgentPanel::new(agents.collect())?,
         config.prompts.clone(),
         config.bot_login.clone(),
         config.master_accounts.clone(),
@@ -210,26 +225,6 @@ fn build(
     .into_concurrent(config.max_concurrent_requests);
 
     Ok(maid)
-}
-
-fn agent(config: &AgentConfig) -> Arc<dyn Agent> {
-    match config.kind {
-        AgentKind::Antigravity => Arc::new(AntigravityCli::new(
-            config.bin.clone(),
-            config.model.clone(),
-            config.effort.clone(),
-        )),
-        AgentKind::Codex => Arc::new(CodexCli::new(
-            config.bin.clone(),
-            config.model.clone(),
-            config.effort.clone(),
-        )),
-        AgentKind::Claude => Arc::new(ClaudeCli::new(
-            config.bin.clone(),
-            config.model.clone(),
-            config.effort.clone(),
-        )),
-    }
 }
 
 async fn shutdown_signal() {

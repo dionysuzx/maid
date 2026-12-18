@@ -23,6 +23,54 @@ just config  # edit it; config.example.toml documents every option
 just start   # then: just status, just logs, just stop
 ```
 
+## Watch agents in Rex
+
+To open one background tab per agent for both reviews and mentions, run the
+local Rex server as Maid's user and put `rex` on the daemon's `PATH`. Enable
+the following section in the active Maid config. Omitting it keeps direct
+execution and requires no Rex installation.
+
+```toml
+[rex]
+enabled = true
+session = "maid"
+cleanup_delay_seconds = 43_200
+failure_cleanup_delay_seconds = 86_400
+```
+
+Maid checks the local user socket at `$XDG_RUNTIME_DIR/rex/server.sock`
+before polling. It opens the session on the first run and reuses it even
+after the last tab closes. Give the session a unique label. An unreachable
+server or duplicate label fails the check. If a tab cannot open during a
+review, that agent fails without retrying outside Rex.
+
+Each tab, such as `owner/repo#42 · codex`, runs a Maid worker that launches
+the usual headless CLI inside Bubblewrap. The tab shows elapsed time, the
+final answer or error, and a resume command when available. The worker
+reports working, done and error to Rex through its
+[Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status).
+Closing a running tab cancels just that agent. Other agents can still finish
+and contribute to the GitHub comment. If the daemon disconnects, the worker
+stops the agent.
+
+The worker sends the result over a private Unix socket before waiting for
+the tab to close. The delay holds no sandbox, worktree or review slot. Set
+either delay to zero for immediate closure. By default successful tabs stay
+for up to 12 hours and failures for up to 24 hours.
+
+When Rex reports that the session is full, Maid closes the tab for the
+oldest successful run and retries once. If no successful tab qualifies,
+Maid closes the oldest failed tab instead. Maid skips running agents,
+manually opened tabs and windows with multiple panes. If no tab qualifies,
+the new agent fails and the other agents continue.
+
+Anyone with access to the Rex session can read the displayed results. The
+worker uses Maid's `PATH`, `HOME`, `CODEX_HOME` and `CLAUDE_CONFIG_DIR`.
+Other environment variables come from the Rex server.
+
+Run `cargo test --locked --test rex -- --ignored` to exercise the integration
+with an isolated Rex server, Bubblewrap and fixture agent commands.
+
 ## Deploy configuration from GitHub
 
 In a trusted repository, commit your TOML as `declarative-infra/config.toml`.

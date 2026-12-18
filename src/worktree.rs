@@ -411,7 +411,7 @@ mod tests {
         let workspace = worktrees.prepare(&target).await.unwrap();
         let output = AgentSandbox::for_agent(AgentKind::Codex)
             .unwrap()
-            .command(&workspace, "sh")
+            .command(&workspace.for_agent("test"), "sh")
             .arg("-ec")
             .arg(
                 "git branch private-branch

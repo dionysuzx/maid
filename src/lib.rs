@@ -15,6 +15,7 @@ pub mod mention_thread;
 pub mod observed_notification;
 pub mod polling_metrics;
 pub mod reviewed_head;
+pub mod rex;
 pub mod sandbox;
 mod scratch;
 pub mod task_limit;

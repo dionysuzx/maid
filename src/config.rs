@@ -8,7 +8,7 @@ use crate::{
     },
 };
 use anyhow::{Context, Result, anyhow, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     env,
     net::{IpAddr, SocketAddr},
@@ -37,12 +37,48 @@ pub struct Config {
     pub github_api_requests_per_hour: GitHubApiRequestRate,
     pub github_notification_window: GitHubNotificationWindow,
     pub agents: Vec<AgentConfig>,
+    pub rex: Option<RexConfig>,
     pub prompts: PromptTemplates,
     pub github_api_ip: Option<IpAddr>,
     pub metrics_bind_address: SocketAddr,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RexConfig {
+    pub session: String,
+    pub cleanup_delay_seconds: u32,
+    pub failure_cleanup_delay_seconds: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RexFile {
+    enabled: bool,
+    session: Option<String>,
+    cleanup_delay_seconds: Option<u32>,
+    failure_cleanup_delay_seconds: Option<u32>,
+}
+
+impl RexFile {
+    fn resolve(self) -> Result<Option<RexConfig>> {
+        let session = self.session.unwrap_or_else(|| "maid".to_owned());
+        let session = session.trim();
+        if session.is_empty() || session.starts_with('-') || session.chars().any(char::is_control) {
+            bail!(
+                "rex.session must be a nonempty label without control characters or a leading '-'"
+            );
+        }
+        Ok(self.enabled.then(|| RexConfig {
+            session: session.to_owned(),
+            cleanup_delay_seconds: self.cleanup_delay_seconds.unwrap_or(12 * 60 * 60),
+            failure_cleanup_delay_seconds: self
+                .failure_cleanup_delay_seconds
+                .unwrap_or(24 * 60 * 60),
+        }))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AgentConfig {
     pub kind: AgentKind,
     pub bin: String,
@@ -135,6 +171,7 @@ impl Config {
             .map(|value| value.parse::<IpAddr>())
             .transpose()
             .context("github_api_ip must be an IPv4 or IPv6 address")?;
+        let rex = file.rex.map(RexFile::resolve).transpose()?.flatten();
         let github_token = token_for(&bot_login)?;
         let metrics_bind_address = file
             .metrics_bind_address
@@ -163,6 +200,7 @@ impl Config {
             github_api_requests_per_hour,
             github_notification_window,
             agents,
+            rex,
             prompts,
             github_api_ip,
             metrics_bind_address,
@@ -186,6 +224,7 @@ struct ConfigFile {
     github_api_requests_per_hour: Option<u32>,
     github_notification_window_hours: Option<u32>,
     agents: Option<Vec<AgentFile>>,
+    rex: Option<RexFile>,
     prompts: Option<PromptsFile>,
     github_api_ip: Option<String>,
     metrics_bind_address: Option<String>,
@@ -454,6 +493,39 @@ mod tests {
         assert!(parse(&format!("max_concurrent_request = 3\n{example}")).is_err());
         assert!(parse(&format!("{example}\nmodle = 'typo'")).is_err());
         assert!(parse(&example.replace("[prompts]", "[prompts]\nmentions = 'typo'")).is_err());
+    }
+
+    #[test]
+    fn rex_requires_opt_in_and_validates_the_session_and_delays() {
+        let parse = |section: &str| -> Result<Option<RexConfig>> {
+            let input = format!("[rex]\n{section}");
+            let file: ConfigFile = toml::from_str(&input)?;
+            file.rex.unwrap().resolve()
+        };
+        assert_eq!(parse("enabled = false").unwrap(), None);
+        let defaults = parse("enabled = true").unwrap().unwrap();
+        assert_eq!(defaults.session, "maid");
+        assert_eq!(defaults.cleanup_delay_seconds, 43_200);
+        assert_eq!(defaults.failure_cleanup_delay_seconds, 86_400);
+
+        let custom = parse("enabled = true\nsession = ' reviews '\ncleanup_delay_seconds = 0\nfailure_cleanup_delay_seconds = 1").unwrap().unwrap();
+        assert_eq!(custom.session, "reviews");
+        assert_eq!(custom.cleanup_delay_seconds, 0);
+        assert_eq!(custom.failure_cleanup_delay_seconds, 1);
+        for invalid in [
+            "session = ' '",
+            "session = '-x'",
+            r#"session = "a\nb""#,
+            "cleanup_delay_seconds = -1",
+            "failure_cleanup_delay_seconds = -1",
+            "cleanup_delay_seconds = 4294967296",
+            "cleanup_delay_second = 1",
+        ] {
+            assert!(
+                parse(&format!("enabled = true\n{invalid}")).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]
