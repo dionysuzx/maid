@@ -44,9 +44,11 @@ metrics_bind_address = "127.0.0.1:9464"
 # github_api_ip = "127.0.0.1"
 
 # Optional. Run each review and mention agent in its own background tab on
-# the local Rex server. Delays keep only the finished tab visible. Set a
-# delay to zero for immediate closure. Defaults are 12 hours on success
-# and 24 hours on failure. A full session can retire finished tabs sooner.
+# the local Rex server. Claude and Codex automatically resume in the
+# temporary checkout. Typing keeps the tab until you exit. Untouched tabs
+# expire after 12 hours on success or 24 hours on failure by default.
+# A full session can retire untouched tabs sooner. Zero closes immediately
+# and skips resume.
 # Omit the section to disable Rex.
 [rex]
 enabled = false

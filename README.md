@@ -45,26 +45,40 @@ server or duplicate label fails the check. If a tab cannot open during a
 review, that agent fails without retrying outside Rex.
 
 Each tab, such as `owner/repo#42 · codex`, runs a Maid worker that launches
-the usual headless CLI inside Bubblewrap. The tab shows elapsed time, the
-final answer or error, and a resume command when available. The worker
-reports working, done and error to Rex through its
+the usual headless CLI inside Bubblewrap. The tab shows elapsed time and the
+final answer or error. The worker reports progress to Rex through its
 [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status).
-Closing a running tab cancels just that agent. Other agents can still finish
-and contribute to the GitHub comment. If the daemon disconnects, the worker
-stops the agent.
+Closing a tab during the review cancels just that agent. Other agents can
+still contribute to the GitHub comment. If the daemon disconnects during
+the review, the worker stops the agent.
 
-The worker sends the result over a private Unix socket before waiting for
-the tab to close. The delay holds no sandbox, worktree or review slot. Set
-either delay to zero for immediate closure. By default successful tabs stay
-for up to 12 hours and failures for up to 24 hours.
+After a successful Claude or Codex run, the worker sends the result over
+a private Unix socket and automatically resumes that conversation in the
+same tab. This requires `/usr/bin/setsid` from util-linux. Follow-ups use
+Claude's manual permission mode or Codex's workspace-write sandbox with
+on-request approvals. The CLI may ask you to trust a new checkout or sign
+in. Maid posts only the original answer and releases the review slot
+without waiting for the interactive session.
+
+An untouched tab expires after 12 hours by default. **Your first keystroke
+keeps the tab until you exit the CLI or close the tab.** The interactive
+session reuses the checkout, Git index and disk-backed overlays in a new
+Bubblewrap process. Export changes before exiting. The checkout and private
+Git refs are temporary, even if you commit. Budget disk space and memory for
+each open CLI.
+
+Failures stay visible for 24 hours by default. Antigravity, runs without a
+resumable session ID and failed launches keep a result tab with no running
+agent. Set either delay to zero for immediate closure. A zero success delay
+also disables interactive resume.
 
 When Rex reports that the session is full, Maid closes the tab for the
 oldest successful run and retries once. If no successful tab qualifies,
-Maid closes the oldest failed tab instead. Maid skips running agents,
-manually opened tabs and windows with multiple panes. If no tab qualifies,
-the new agent fails and the other agents continue.
+Maid closes the oldest failed tab instead. Maid skips in-progress reviews,
+tabs you've taken over, manually opened tabs and windows with multiple
+panes. If no tab qualifies, the new agent fails and the others continue.
 
-Anyone with access to the Rex session can read the displayed results. The
+Anyone with input access to the Rex session can use the agent account. The
 worker uses Maid's `PATH`, `HOME`, `CODEX_HOME` and `CLAUDE_CONFIG_DIR`.
 Other environment variables come from the Rex server.
 
@@ -111,12 +125,13 @@ and bare Git overlays. OverlayFS requires this storage to live outside the
 directories it overlays, including the home directory. Only `/dev/shm`
 remains memory-backed among the agent's temporary directories.
 
-- When the agent exits, Bubblewrap stops its helpers and Maid deletes its
-  scratch directory. After a crash, the next startup removes abandoned
+- When the last agent process for a run exits, Maid deletes its scratch
+  directory. After a crash, the next startup removes abandoned
   directories. File locks protect active runs from other Maid processes.
   Allow enough free disk space for all simultaneous runs. Maid sets no quota.
 - Maid keeps the checkout and Codex result under `git_dir/runs` until it reads
-  the answer. It removes leftover runs on startup and reuses `git_dir/repos`.
+  the answer or the resumed CLI exits, whichever comes last. It preserves
+  active Rex checkouts across daemon restarts and reuses `git_dir/repos`.
 - The active CLI's existing state directory stays writable for logins and
   session history. These are `~/.gemini`, `~/.claude` and `~/.codex` respectively
   for Antigravity, Claude and Codex. Use dedicated absolute directories for

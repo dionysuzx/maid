@@ -41,15 +41,15 @@ impl GitWorktrees {
             .join(format!("{}.git", target.repo())))
     }
 
-    /// Holds every run's workspace and nothing else, so its owner can delete
-    /// it whole.
+    /// Each directory here belongs to one run. A retained Rex tab can
+    /// outlive the daemon that prepared its checkout.
     fn workspaces_dir(&self) -> PathBuf {
         self.root.join("runs")
     }
 
     /// Makes this process the only owner of the git dir for as long as the
-    /// returned guard lives, then deletes the workspaces a previous owner
-    /// left behind; `cleanup` later prunes their git worktree records. Call
+    /// returned guard lives. Clean up abandoned workspaces on startup.
+    /// `cleanup` later prunes their git worktree records. Call
     /// at startup, before any run starts. Fails if another Maid owns it.
     pub async fn take_ownership(&self) -> Result<GitDirOwner> {
         tokio::fs::create_dir_all(&self.root)
@@ -73,7 +73,7 @@ impl GitWorktrees {
         }
 
         let runs = self.workspaces_dir();
-        if let Err(err) = workspace::remove_dir(runs.clone()).await {
+        if let Err(err) = workspace::reap_checkouts(runs.clone()).await {
             warn!(path = %runs.display(), error = ?err, "failed to remove leftover workspaces");
         }
         Ok(GitDirOwner { _lock: lock })
@@ -439,7 +439,25 @@ mod tests {
             run_git(workspace.repo(), &["branch", "--list", "private-branch"]),
             ""
         );
+        let paths = workspace.for_agent("test");
+        let retained = paths.retain().unwrap();
         worktrees.cleanup(workspace).await.unwrap();
+        let _owner = worktrees.take_ownership().await.unwrap();
+        let output = AgentSandbox::for_agent(AgentKind::Codex)
+            .unwrap()
+            .command(&paths, "sh")
+            .args(["-ec", "git rev-parse --verify --quiet private-branch >/dev/null; git show :file.txt; cat file.txt"])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"change\nchange\n");
+        drop(retained);
+        assert!(!paths.root().exists());
         assert!(!scratch.exists());
     }
 

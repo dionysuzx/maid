@@ -1,14 +1,15 @@
 use crate::scratch::Scratch;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs, io,
+    fs::{self, File, TryLockError},
+    io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
-/// Paths available to a running agent. Only the daemon owns the scratch
-/// lock and can remove the workspace, even when another process runs the CLI.
+/// Paths available to a running agent. The daemon owns cleanup until a
+/// completed review is retained by its Rex worker.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentWorkspace {
     pub target: String,
@@ -28,6 +29,34 @@ impl AgentWorkspace {
 
     pub fn checkout(&self) -> PathBuf {
         self.root.join("checkout")
+    }
+}
+
+/// Acquired before the worker replies. The daemon can release its copy
+/// immediately and a new daemon can reap abandoned runs without races.
+pub(crate) struct RetainedWorkspace {
+    root: PathBuf,
+    _checkout_lock: File,
+    _scratch: Scratch,
+}
+
+impl AgentWorkspace {
+    pub(crate) fn retain(&self) -> io::Result<RetainedWorkspace> {
+        let lock = File::open(&self.root)?;
+        lock.try_lock()?;
+        Ok(RetainedWorkspace {
+            root: self.root.clone(),
+            _checkout_lock: lock,
+            _scratch: Scratch::share(&self.scratch)?,
+        })
+    }
+}
+
+impl Drop for RetainedWorkspace {
+    fn drop(&mut self) {
+        if let Err(error) = remove_tree(&self.root) {
+            eprintln!("Could not remove checkout, will retry on startup: {error}");
+        }
     }
 }
 
@@ -91,16 +120,50 @@ impl Workspace {
     pub async fn remove(self) -> io::Result<()> {
         tokio::task::spawn_blocking(move || {
             drop(self.scratch);
-            remove_tree(&self.root)
+            remove_unlocked(&self.root)
         })
         .await?
     }
 }
 
-/// Removes `path` and everything under it, including read-only directories
-/// such as a Go module cache. A missing path counts as removed.
-pub async fn remove_dir(path: PathBuf) -> io::Result<()> {
-    tokio::task::spawn_blocking(move || remove_tree(&path)).await?
+/// A retained checkout or shared scratch directory stays live until its
+/// last owner releases the lock. A concurrent cleanup may have won already.
+pub(crate) fn remove_unlocked(path: &Path) -> io::Result<()> {
+    let lock = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    match lock.try_lock() {
+        Ok(()) => remove_tree(path),
+        Err(TryLockError::WouldBlock) => Ok(()),
+        Err(TryLockError::Error(err)) => Err(err),
+    }
+}
+
+pub(crate) async fn reap_checkouts(runs: PathBuf) -> io::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        match runs.symlink_metadata() {
+            Ok(meta) if meta.is_symlink() => return fs::remove_file(&runs),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        for entry in fs::read_dir(&runs)? {
+            let entry = entry?;
+            let path = entry.path();
+            let result = if entry.file_type()?.is_dir() {
+                remove_unlocked(&path)
+            } else {
+                fs::remove_file(&path)
+            };
+            if let Err(error) = result {
+                tracing::warn!(path = %path.display(), %error, "could not reclaim abandoned checkout");
+            }
+        }
+        Ok(())
+    })
+    .await?
 }
 
 // GNU rm and find can walk deeper than the daemon's open-file limit.
@@ -217,9 +280,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checkout_reaper_never_follows_symlinks() {
+        let parent = tempfile::tempdir().unwrap();
+        let runs = parent.path().join("runs");
+        let keep = parent.path().join("important");
+        fs::create_dir(&keep).unwrap();
+        fs::create_dir(keep.join("contents")).unwrap();
+        std::os::unix::fs::symlink(&keep, &runs).unwrap();
+        reap_checkouts(runs.clone()).await.unwrap();
+        assert!(!runs.is_symlink());
+        fs::create_dir(&runs).unwrap();
+        std::os::unix::fs::symlink(&keep, runs.join("link")).unwrap();
+        reap_checkouts(runs).await.unwrap();
+        assert!(keep.join("contents").is_dir());
+    }
+
+    #[tokio::test]
     async fn removing_a_missing_directory_succeeds() {
         let parent = tempfile::tempdir().unwrap();
 
-        remove_dir(parent.path().join("missing")).await.unwrap();
+        reap_checkouts(parent.path().join("missing")).await.unwrap();
     }
 }

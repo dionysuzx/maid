@@ -98,8 +98,12 @@ impl Server {
             "program_status",
         ]))
         .unwrap();
-        assert_eq!(status["records"][0]["app"], "maid");
-        status["records"][0]["state"].as_str().unwrap().to_owned()
+        let records = status["records"].as_array().unwrap();
+        let maid = records
+            .iter()
+            .find(|r| r["id"] == "maid-review" && r["app"] == "maid")
+            .unwrap();
+        maid["state"].as_str().unwrap().to_owned()
     }
 
     async fn wait_for_tabs(&self, count: usize) -> Vec<Value> {
@@ -441,4 +445,207 @@ echo '{"result":"ok"}'"#,
     assert!(err.to_string().contains("maximum of 1 windows"), "{err:#}");
     assert_eq!(server.tabs(), before);
     second.remove().await.unwrap();
+}
+
+const SESSION: &str = "01a289ae-0a6c-7983-a1c9-2971f267f0ae";
+const RESUMING_AGENT: &str = r#"
+if [ -t 0 ]; then
+    test -t 1 && test -t 2 || exit 2
+    stty size </dev/tty > size
+    test "$(cat prompt)" = review
+    test "$(cat /tmp/state)" = saved
+    printf '%s\n' "$@" > args
+    printf '\033]7501;state=idle:app=claude-code\007'
+    echo native-ready
+    touch ready
+    IFS= read -r text
+    printf '%s' "$text" > typed
+    IFS= read -r text
+    test "$text" = exit
+    exit 0
+fi
+cat > prompt
+echo saved >/tmp/state
+case "$0" in
+    *codex)
+        echo '{"type":"thread.started","thread_id":"01a289ae-0a6c-7983-a1c9-2971f267f0ae"}'
+        echo '{"type":"item.completed","item":{"type":"agent_message","text":"reviewed"}}'
+        ;;
+    *claude)
+        echo '{"result":"reviewed","session_id":"01a289ae-0a6c-7983-a1c9-2971f267f0ae"}'
+        ;;
+esac
+"#;
+
+async fn resumed(server: &Server, kind: AgentKind, delay: u32) -> (PathBuf, String) {
+    let agent = server.agent(&server.rex(delay, 60), kind, RESUMING_AGENT);
+    let workspace = server.workspace();
+    let checkout = workspace.checkout();
+    let result = timeout(
+        Duration::from_secs(10),
+        agent.run(&workspace.for_agent("org/project#7"), "review"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.response, "reviewed");
+    assert_eq!(result.session_id.as_deref(), Some(SESSION));
+    workspace.remove().await.unwrap();
+    let tabs = server.wait_for_tabs(1).await;
+    let block = tabs[0]["focused_block_id"].as_str().unwrap().to_owned();
+    for _ in 0..80 {
+        if checkout.join("ready").exists() {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    let screen = server.cli(&["capture", "-s", "maid", "-b", &block, "--trim"]);
+    assert!(screen.contains("native-ready"), "{screen}");
+    assert_eq!(server.status(&block), "done");
+    let args = fs::read_to_string(checkout.join("args")).unwrap();
+    let flags = match kind {
+        AgentKind::Claude => "--permission-mode\nmanual\n--resume",
+        AgentKind::Codex => {
+            "--ask-for-approval\non-request\n--sandbox\nworkspace-write\nresume\n--include-non-interactive\n--all"
+        }
+        AgentKind::Antigravity => unreachable!(),
+    };
+    assert_eq!(args, format!("{flags}\n{SESSION}\n"));
+    assert!(
+        fs::read_to_string(checkout.join("size"))
+            .unwrap()
+            .split_whitespace()
+            .all(|n| n.parse::<usize>().unwrap() > 0)
+    );
+    (checkout, block)
+}
+
+#[tokio::test]
+#[ignore = "requires the Rex CLI and Bubblewrap with OverlayFS"]
+async fn native_codex_keeps_the_checkout_and_first_input_protects_it_from_cleanup() {
+    let server = Server::with_limit(1).await;
+    let (checkout, block) = resumed(&server, AgentKind::Codex, 2).await;
+    server.cli(&["send", "-s", "maid", "-b", &block, "f"]);
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(server.status(&block), "idle");
+    server.cli(&["send", "-s", "maid", "-b", &block, "ollow up\r"]);
+    timeout(Duration::from_secs(3), async {
+        while !checkout.join("typed").exists() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(checkout.join("typed")).unwrap(),
+        "follow up"
+    );
+    let next = server.workspace();
+    let agent = server.agent(&server.rex(0, 0), AgentKind::Claude, "exit 1");
+    let err = agent
+        .run(&next.for_agent("org/project#8"), "review")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("maximum of 1 windows"), "{err:#}");
+    next.remove().await.unwrap();
+
+    server.cli(&["send", "-s", "maid", "-b", &block, "exit\r"]);
+    server.wait_for_tabs(0).await;
+    assert!(!checkout.parent().unwrap().exists());
+}
+
+#[tokio::test]
+#[ignore = "requires the Rex CLI and Bubblewrap with OverlayFS"]
+async fn interrupting_a_resumed_agent_closes_the_tab() {
+    let server = Server::start().await;
+    let (checkout, block) = resumed(&server, AgentKind::Claude, 60).await;
+    server.cli(&["send", "-s", "maid", "-b", &block, "\x03"]);
+    server.wait_for_tabs(0).await;
+    assert!(!checkout.parent().unwrap().exists());
+}
+
+#[tokio::test]
+#[ignore = "requires the Rex CLI and Bubblewrap with OverlayFS"]
+async fn native_claude_expires_if_untouched() {
+    let server = Server::start().await;
+    let (checkout, _) = resumed(&server, AgentKind::Claude, 2).await;
+    server.wait_for_tabs(0).await;
+    assert!(!checkout.parent().unwrap().exists());
+}
+
+#[tokio::test]
+#[ignore = "requires the Rex CLI and Bubblewrap with OverlayFS"]
+async fn native_claude_releases_the_checkout_when_evicted() {
+    let server = Server::with_limit(1).await;
+    let (checkout, _) = resumed(&server, AgentKind::Claude, 60).await;
+    let next = server.workspace();
+    let agent = server.agent(&server.rex(0, 0), AgentKind::Codex,
+        r#"cat >/dev/null; echo '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'"#);
+    agent
+        .run(&next.for_agent("org/project#8"), "review")
+        .await
+        .unwrap();
+    next.remove().await.unwrap();
+    server.wait_for_tabs(0).await;
+    timeout(Duration::from_secs(3), async {
+        while checkout.parent().unwrap().exists() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires the Rex CLI and Bubblewrap with OverlayFS"]
+async fn a_failed_native_launch_does_not_replace_the_review_or_hold_the_checkout() {
+    let server = Server::start().await;
+    let agent = server.agent(
+        &server.rex(3, 60),
+        AgentKind::Claude,
+        r#"
+if [ -t 0 ]; then echo "no saved conversation" >&2; exit 1; fi
+cat >/dev/null
+echo '{"result":"reviewed","session_id":"01a289ae-0a6c-7983-a1c9-2971f267f0ae"}'"#,
+    );
+    let workspace = server.workspace();
+    let root = workspace.root().to_owned();
+    let result = agent
+        .run(&workspace.for_agent("org/project#7"), "review")
+        .await
+        .unwrap();
+    assert_eq!(result.response, "reviewed");
+    workspace.remove().await.unwrap();
+    let tabs = server.wait_for_tabs(1).await;
+    let block = tabs[0]["focused_block_id"].as_str().unwrap();
+    timeout(Duration::from_secs(2), async {
+        while root.exists() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let screen = server.cli(&["capture", "-s", "maid", "-b", block, "--trim"]);
+    assert!(
+        screen.contains("reviewed") && screen.contains("no saved conversation"),
+        "{screen}"
+    );
+    server.wait_for_tabs(0).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the Rex CLI and Bubblewrap with OverlayFS"]
+async fn zero_retention_skips_native_launch() {
+    let server = Server::start().await;
+    let agent = server.agent(&server.rex(0, 60), AgentKind::Codex, RESUMING_AGENT);
+    let workspace = server.workspace();
+    let result = agent
+        .run(&workspace.for_agent("org/project#7"), "review")
+        .await
+        .unwrap();
+    assert_eq!(result.session_id.as_deref(), Some(SESSION));
+    server.wait_for_tabs(0).await;
+    assert!(workspace.checkout().join("prompt").exists());
+    assert!(!workspace.checkout().join("ready").exists());
+    workspace.remove().await.unwrap();
 }
