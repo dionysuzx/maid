@@ -1,7 +1,7 @@
 use crate::{
     agent::{Agent, AgentKind, AgentLabel, AgentRun},
     sandbox::AgentSandbox,
-    workspace::Workspace,
+    workspace::AgentWorkspace,
 };
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
@@ -42,7 +42,7 @@ impl Agent for AntigravityCli {
     /// Sends the prompt as one stream-json message on stdin, which keeps it
     /// out of the process list, then closes stdin so `agy` exits after the
     /// turn.
-    async fn run(&self, workspace: &Workspace, prompt: &str) -> Result<AgentRun> {
+    async fn run(&self, workspace: &AgentWorkspace, prompt: &str) -> Result<AgentRun> {
         let mut child = AgentSandbox::for_agent(self.label.kind)?
             .command(workspace, &self.bin)
             .arg("--input-format")
@@ -134,6 +134,7 @@ struct AntigravityResult {
 mod tests {
     use super::*;
     use crate::test_support::write_script;
+    use crate::workspace::Workspace;
     use std::{fs, path::Path};
 
     fn fake_agy(dir: &Path, script: &str) -> String {
@@ -160,7 +161,7 @@ echo '{"event":"result","result":{"conversation_id":"conversation-1","status":"S
         let workspace = Workspace::for_test(temp.path());
 
         let run = AntigravityCli::new(bin, "gemini-4-neon", "high")
-            .run(&workspace, "please review\n\"carefully\"")
+            .run(&workspace.for_agent("test"), "please review\n\"carefully\"")
             .await
             .unwrap();
 
@@ -195,7 +196,7 @@ exit 1
         );
 
         let err = AntigravityCli::new(bin, "neon", "high")
-            .run(&Workspace::for_test(temp.path()), "p")
+            .run(&Workspace::for_test(temp.path()).for_agent("test"), "p")
             .await
             .unwrap_err();
 
@@ -219,7 +220,7 @@ echo '{"event":"result","result":{"conversation_id":"conversation-1","status":"C
         );
 
         let err = AntigravityCli::new(bin, "gemini-4-neon", "high")
-            .run(&Workspace::for_test(temp.path()), "p")
+            .run(&Workspace::for_test(temp.path()).for_agent("test"), "p")
             .await
             .unwrap_err();
 
@@ -242,7 +243,7 @@ exit 1
         );
 
         let err = AntigravityCli::new(bin, "gemini-4-neon", "high")
-            .run(&Workspace::for_test(temp.path()), "p")
+            .run(&Workspace::for_test(temp.path()).for_agent("test"), "p")
             .await
             .unwrap_err();
 

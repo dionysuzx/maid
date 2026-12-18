@@ -1,7 +1,7 @@
 use crate::{
     agent::{Agent, AgentKind, AgentLabel, AgentRun},
     sandbox::AgentSandbox,
-    workspace::Workspace,
+    workspace::AgentWorkspace,
 };
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
@@ -39,7 +39,7 @@ impl Agent for ClaudeCli {
         &self.label
     }
 
-    async fn run(&self, workspace: &Workspace, prompt: &str) -> Result<AgentRun> {
+    async fn run(&self, workspace: &AgentWorkspace, prompt: &str) -> Result<AgentRun> {
         let mut child = AgentSandbox::for_agent(self.label.kind)?
             .command(workspace, &self.bin)
             .arg("--print")
@@ -98,6 +98,7 @@ struct ClaudeResult {
 mod tests {
     use super::*;
     use crate::test_support::write_script;
+    use crate::workspace::Workspace;
     use std::{fs, path::Path};
 
     fn fake_claude(dir: &Path, script: &str) -> String {
@@ -121,7 +122,7 @@ printf '%s' '{"type":"result","subtype":"success","is_error":false,"result":"  r
         let workspace = Workspace::for_test(temp.path());
 
         let run = ClaudeCli::new(bin, "claude-opus-5-5", "high")
-            .run(&workspace, "please review")
+            .run(&workspace.for_agent("test"), "please review")
             .await
             .unwrap();
 
@@ -155,7 +156,7 @@ exit 1
         );
 
         let err = ClaudeCli::new(bin, "opus", "high")
-            .run(&Workspace::for_test(temp.path()), "p")
+            .run(&Workspace::for_test(temp.path()).for_agent("test"), "p")
             .await
             .unwrap_err();
 

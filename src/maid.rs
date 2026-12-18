@@ -934,7 +934,8 @@ where
     ) -> Result<AgentRun> {
         let label = agent.label();
         let worktree = self.worktrees.prepare(target).await?;
-        let run = agent.run(&worktree, prompt).await;
+        let workspace = worktree.for_agent(format!("{}#{}", target.repo_key(), target.number()));
+        let run = agent.run(&workspace, prompt).await;
         if let Err(err) = self.worktrees.cleanup(worktree).await {
             warn!(error = ?err, "failed to clean up worktree; startup removes leftovers");
         }
@@ -1668,7 +1669,11 @@ mod tests {
             &self.label
         }
 
-        async fn run(&self, workspace: &Workspace, prompt: &str) -> Result<AgentRun> {
+        async fn run(
+            &self,
+            workspace: &crate::workspace::AgentWorkspace,
+            prompt: &str,
+        ) -> Result<AgentRun> {
             self.calls
                 .lock()
                 .unwrap()
@@ -1708,7 +1713,11 @@ mod tests {
             &self.label
         }
 
-        async fn run(&self, workspace: &Workspace, _prompt: &str) -> Result<AgentRun> {
+        async fn run(
+            &self,
+            workspace: &crate::workspace::AgentWorkspace,
+            _prompt: &str,
+        ) -> Result<AgentRun> {
             self.calls
                 .lock()
                 .unwrap()
