@@ -365,6 +365,7 @@ impl WorkTarget {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CommentMention {
+    pub node_id: String,
     pub author: String,
     pub body: String,
     pub api_url: String,
@@ -372,10 +373,13 @@ pub struct CommentMention {
     pub target: WorkTarget,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ReviewState {
-    Pending,
+/// The state of the exact comment text returned by discovery.
+#[derive(Debug, Eq, PartialEq)]
+pub enum MentionStatus {
     Handled,
+    Original,
+    EditedBy(String),
+    UnknownEditor,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

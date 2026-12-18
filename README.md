@@ -23,6 +23,32 @@ just config  # edit it; config.example.toml documents every option
 just start   # then: just status, just logs, just stop
 ```
 
+## How quickly Maid picks up work
+
+Maid uses the bot's existing credentials to check each repository in
+`auto_review_repos` for open PRs, conversation comments and inline review
+comments. This needs no GitHub App, webhook receiver or admin access.
+Each listing covers the first 50 entries. Comments must have been updated
+within `github_notification_window_hours`, including at startup.
+
+Maid targets three seconds per listing for the first minute after startup
+or activity, then five seconds while idle. It sends conditional requests
+and retries unfinished work even when GitHub returns an unchanged page.
+Inbox polling follows GitHub's requested interval across repositories.
+Public PR searches by author run once a minute.
+
+All API calls share `github_api_requests_per_hour`, including conditional
+requests. The default is 3600, or one request per second. Explicit limits
+still apply. A pass takes three requests per repository, or four with
+requested reviewers and `continuous_review = false`. At 1200 requests per
+hour, three checks use nine seconds of budget. See `minimum_pass_seconds`
+in the startup log. Verification, busy workers and API backoff add latency.
+
+For both inbox and repository mentions, Maid checks the author and latest
+editor against `master_accounts`. It uses GitHub GraphQL to verify the exact
+comment text and look for the bot's 👍 before starting work. It skips edits
+by unknown or untrusted editors and retries failed verification on a later poll.
+
 ## Watch agents in Rex
 
 To open one background tab per agent for both reviews and mentions, run the

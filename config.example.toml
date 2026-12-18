@@ -1,11 +1,14 @@
 # Required.
 bot_login = "maid-bot"
+# Trust the author and, for edited mentions, the most recent editor.
+# Use the full login for GitHub Apps, e.g. "helper[bot]".
 master_accounts = ["your-name"]
 
 # Optional. Defaults to master_accounts when omitted.
 auto_review_accounts = ["your-name"]
 
-# Optional. Empty or omitted disables automatic PR-open reviews.
+# Optional. Fast polling for PRs and mentions in these repositories.
+# Empty or omitted leaves notification and public-author discovery enabled.
 auto_review_repos = ["your-name/maid"]
 
 # Optional. Reviews every open PR authored by these accounts when its base
@@ -27,11 +30,12 @@ continuous_review = false
 git_dir = "~/.maid/git"
 max_concurrent_requests = 1
 
-# Optional. This is the one global GitHub REST request-rate knob. Every GitHub
+# Optional. This is the one global GitHub API request-rate knob. Every GitHub
 # API call Maid makes is paced through this budget, including concurrent tasks.
-github_api_requests_per_hour = 1200
+# Includes conditional polls. At 3600, one request can start each second.
+github_api_requests_per_hour = 3600
 
-# Optional. How far back each notification poll searches. Defaults to 24 hours.
+# Optional. Lookback for notifications, repository comments and review requests.
 github_notification_window_hours = 24
 
 # Optional. Prometheus metrics are served at /metrics on this address.
