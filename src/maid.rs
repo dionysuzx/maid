@@ -1,3 +1,5 @@
+mod polling;
+
 use crate::agent::{Agent, AgentPanel, AgentRun};
 use crate::agent_comment::{AgentReply, agent_comment};
 use crate::auto_review::{
@@ -475,7 +477,7 @@ where
     ) -> Result<Vec<TaskAssessment>> {
         let thread = self.load_mention_thread(notification).await?;
         let plan = plan_mention_thread(thread);
-        self.apply_mention_thread_plan(notification, plan, observed_pending_markers)
+        self.apply_mention_thread_plan(Some(notification), plan, observed_pending_markers)
             .await
     }
 
@@ -484,55 +486,43 @@ where
         let mut observations = Vec::new();
 
         for mention in mentions {
-            if let Some(observation) = self.observe_mention(notification, mention).await? {
-                observations.push(observation);
+            if let Some(request) = self.mention_request(&mention.author, &mention.body)? {
+                observations.push(self.observe_mention(mention, request).await?);
             }
         }
 
         Ok(MentionThread::from_observations(observations))
     }
 
+    fn mention_request(&self, author: &str, body: &str) -> Result<Option<MentionRequest>> {
+        if author.eq_ignore_ascii_case(&self.bot_login)
+            || !self.master_accounts.contains(&author.to_ascii_lowercase())
+        {
+            return Ok(None);
+        }
+        MentionRequest::parse(body, &self.bot_login)
+    }
+
     async fn observe_mention(
         &self,
-        notification: &Notification,
         mention: CommentMention,
-    ) -> Result<Option<MentionObservation>> {
-        if mention.author.eq_ignore_ascii_case(&self.bot_login) {
-            return Ok(None);
-        }
-
-        if !self
-            .master_accounts
-            .contains(&mention.author.to_ascii_lowercase())
-        {
-            info!(
-                notification_id = notification.id,
-                mention = %mention.html_url,
-                author = %mention.author,
-                "skipping mention from non-master account"
-            );
-            return Ok(None);
-        }
-
-        let Some(request) = MentionRequest::parse(&mention.body, &self.bot_login)? else {
-            return Ok(None);
-        };
-
+        request: MentionRequest,
+    ) -> Result<MentionObservation> {
         let state = self.github.mention_state(&mention, &self.bot_login).await?;
         let marker = PendingHandledMarker::for_mention(&mention);
         let has_pending_marker = self.pending_handled_markers.contains(&marker)?;
 
-        Ok(Some(MentionObservation::new(
+        Ok(MentionObservation::new(
             mention,
             request,
             state,
             has_pending_marker,
-        )))
+        ))
     }
 
     async fn apply_mention_thread_plan(
         &self,
-        notification: &Notification,
+        notification: Option<&Notification>,
         plan: MentionThreadPlan,
         observed_pending_markers: &mut HashSet<PendingHandledMarker>,
     ) -> Result<Vec<TaskAssessment>> {
@@ -542,7 +532,6 @@ where
             match action {
                 MentionThreadAction::StartTask { mention, task } => {
                     assessments.push(TaskAssessment::Ready(Box::new(TaskIntent::Mention {
-                        notification: notification.clone(),
                         mention: Box::new(mention),
                         task,
                     })));
@@ -551,7 +540,6 @@ where
                     observed_pending_markers.insert(marker);
                     self.github.mark_mention_handled(&mention).await?;
                     info!(
-                        notification_id = notification.id,
                         mention = %mention.html_url,
                         "refreshed pending completed mention handled marker"
                     );
@@ -560,7 +548,6 @@ where
                 MentionThreadAction::ForgetHandledMarker { mention, marker } => {
                     self.pending_handled_markers.remove(&marker)?;
                     info!(
-                        notification_id = notification.id,
                         mention = %mention.html_url,
                         "skipping already handled mention"
                     );
@@ -569,7 +556,9 @@ where
             }
         }
 
-        if plan.notification == MentionNotificationPlan::MarkRead {
+        if plan.notification == MentionNotificationPlan::MarkRead
+            && let Some(notification) = notification
+        {
             self.github.mark_notification_handled(notification).await?;
         }
 
@@ -615,19 +604,7 @@ where
         &self,
         latest: &CommentMention,
     ) -> Result<MentionThreadRead> {
-        if !self
-            .master_accounts
-            .contains(&latest.author.to_ascii_lowercase())
-        {
-            return Ok(choose_mention_thread_read(
-                latest,
-                None,
-                None,
-                &self.bot_login,
-            ));
-        }
-
-        let Some(request) = MentionRequest::parse(&latest.body, &self.bot_login)? else {
+        let Some(request) = self.mention_request(&latest.author, &latest.body)? else {
             return Ok(choose_mention_thread_read(
                 latest,
                 None,
@@ -728,6 +705,16 @@ where
             }
         }
 
+        candidates.extend(self.public_candidates().await?);
+        Ok(deduplicate_auto_review_candidates(
+            candidates,
+            &self.auto_review_accounts,
+            &self.auto_review_public_accounts,
+        ))
+    }
+
+    async fn public_candidates(&self) -> Result<Vec<AutoReviewCandidate>> {
+        let mut candidates = Vec::new();
         let mut authors = self.auto_review_public_accounts.iter().collect::<Vec<_>>();
         authors.sort_unstable();
         for author in authors {
@@ -740,11 +727,7 @@ where
             }
         }
 
-        Ok(deduplicate_auto_review_candidates(
-            candidates,
-            &self.auto_review_accounts,
-            &self.auto_review_public_accounts,
-        ))
+        Ok(candidates)
     }
 
     fn repository_listings(&self) -> Vec<(OpenPullRequestOrder, AutoReviewSource)> {
@@ -778,11 +761,7 @@ where
         }
 
         match *intent {
-            TaskIntent::Mention {
-                notification,
-                mention,
-                task,
-            } => self.start_mention_task(notification, mention, task).await,
+            TaskIntent::Mention { mention, task } => self.start_mention_task(mention, task).await,
             TaskIntent::AutoReviewPullRequest { pr, task, tree } => {
                 self.start_auto_review_task(pr, task, tree).await
             }
@@ -791,13 +770,11 @@ where
 
     async fn start_mention_task(
         &self,
-        notification: Notification,
         mention: Box<CommentMention>,
         task: AgentTask,
     ) -> Result<TaskStartOutcome> {
         self.github.mark_mention_started(&mention).await?;
         info!(
-            notification_id = notification.id,
             target = %mention.target.html_url(),
             mention = %mention.html_url,
             task_kind = task.task_kind(),
@@ -805,7 +782,6 @@ where
         );
 
         Ok(TaskStartOutcome::Started(Box::new(StartedTask::Mention {
-            notification,
             mention,
             task,
         })))
@@ -814,11 +790,7 @@ where
     async fn finish_task(&self, task: Box<StartedTask>) -> Result<()> {
         let kind = task.review_kind();
         let result = match *task {
-            StartedTask::Mention {
-                notification,
-                mention,
-                task,
-            } => self.finish_mention_task(notification, mention, task).await,
+            StartedTask::Mention { mention, task } => self.finish_mention_task(mention, task).await,
             StartedTask::AutoReviewPullRequest { pr, task, tree } => {
                 self.finish_auto_review_task(pr, task, tree).await
             }
@@ -829,7 +801,6 @@ where
 
     async fn finish_mention_task(
         &self,
-        notification: Notification,
         mention: Box<CommentMention>,
         task: AgentTask,
     ) -> Result<()> {
@@ -840,7 +811,6 @@ where
         self.pending_handled_markers.record(&marker)?;
         if let Err(err) = self.github.mark_mention_handled(&mention).await {
             error!(
-                notification_id = notification.id,
                 target = %mention.target.html_url(),
                 mention = %mention.html_url,
                 error = ?err,
@@ -848,7 +818,6 @@ where
             );
         }
         info!(
-            notification_id = notification.id,
             target = %mention.target.html_url(),
             mention = %mention.html_url,
             "responded to mention"
@@ -1005,9 +974,15 @@ where
     }
 
     pub async fn run_once(&self) -> Result<PollReport> {
-        let pending_markers = self.maid.pending_handled_markers.pending()?;
-
         let notifications = self.maid.github.notifications().await?;
+        let mut report = self.handle_notifications(notifications).await?;
+        let candidates = self.maid.auto_review_candidates().await?;
+        self.handle_candidates(candidates, &mut report).await;
+        Ok(report)
+    }
+
+    async fn handle_notifications(&self, notifications: Vec<Notification>) -> Result<PollReport> {
+        let pending_markers = self.maid.pending_handled_markers.pending()?;
         let mut report = PollReport {
             seen: notifications.len(),
             ..PollReport::default()
@@ -1060,21 +1035,38 @@ where
             }
         }
 
-        for candidate in self.maid.auto_review_candidates().await? {
+        report.failed += self
+            .maid
+            .retry_pending_handled_markers(pending_markers, &observed_pending_markers)
+            .await?;
+        report.in_flight = self.work.in_flight();
+        Ok(report)
+    }
+
+    async fn handle_candidates(
+        &self,
+        candidates: impl IntoIterator<Item = AutoReviewCandidate>,
+        report: &mut PollReport,
+    ) -> bool {
+        let mut retry = false;
+        for candidate in candidates {
             let pr = &candidate.pr;
             report.seen += 1;
             let Some(reservation) = self.work.try_reserve(task_key_for_trigger(&pr.html_url))
             else {
+                retry = true;
                 report.skipped += 1;
                 continue;
             };
 
             match self.maid.task_for_auto_review_candidate(&candidate).await {
                 Ok(TaskAssessment::Ready(intent)) => {
-                    self.start_reserved(intent, reservation, &mut report).await;
+                    retry = true;
+                    self.start_reserved(intent, reservation, report).await;
                 }
                 Ok(TaskAssessment::Skipped) => report.skipped += 1,
                 Err(err) => {
+                    retry = true;
                     report.failed += 1;
                     error!(
                         pr = %pr.html_url,
@@ -1085,12 +1077,8 @@ where
             }
         }
 
-        report.failed += self
-            .maid
-            .retry_pending_handled_markers(pending_markers, &observed_pending_markers)
-            .await?;
         report.in_flight = self.work.in_flight();
-        Ok(report)
+        retry
     }
 
     async fn handle_assessments(
@@ -1245,7 +1233,6 @@ enum TaskStartOutcome {
 #[derive(Clone, Debug)]
 enum TaskIntent {
     Mention {
-        notification: Notification,
         mention: Box<CommentMention>,
         task: AgentTask,
     },
@@ -1267,12 +1254,7 @@ impl TaskIntent {
 
     fn log_task_limit_reached(&self) {
         match self {
-            Self::Mention {
-                notification,
-                mention,
-                ..
-            } => info!(
-                notification_id = notification.id,
+            Self::Mention { mention, .. } => info!(
                 target = %mention.target.html_url(),
                 mention = %mention.html_url,
                 "skipping mention because the 24-hour task limit is reached"
@@ -1289,7 +1271,6 @@ impl TaskIntent {
 #[derive(Clone, Debug)]
 enum StartedTask {
     Mention {
-        notification: Notification,
         mention: Box<CommentMention>,
         task: AgentTask,
     },
@@ -1310,12 +1291,7 @@ impl StartedTask {
 
     fn log_failure(&self, err: &anyhow::Error) {
         match self {
-            Self::Mention {
-                notification,
-                mention,
-                ..
-            } => error!(
-                notification_id = notification.id,
+            Self::Mention { mention, .. } => error!(
                 target = %mention.target.html_url(),
                 mention = %mention.html_url,
                 error = ?err,
@@ -1389,6 +1365,7 @@ fn deduplicate_auto_review_candidates(
 
 #[cfg(test)]
 mod tests {
+    mod polling;
     use super::*;
     use crate::agent::AgentKind;
     use crate::agent::AgentLabel;
@@ -2010,7 +1987,6 @@ mod tests {
         let first_mention = mention_with_comment("dionysuzx", "@maid-bot first", "2");
         let second_mention = mention_with_comment("dionysuzx", "@maid-bot second", "3");
         let first = TaskIntent::Mention {
-            notification: notification_with_comment("n1", "2"),
             task: AgentTask {
                 pr_url: first_mention.target.html_url().to_string(),
                 origin: AgentTaskOrigin::Mention {
@@ -2022,7 +1998,6 @@ mod tests {
             mention: Box::new(first_mention),
         };
         let second = TaskIntent::Mention {
-            notification: notification_with_comment("n1", "3"),
             task: AgentTask {
                 pr_url: second_mention.target.html_url().to_string(),
                 origin: AgentTaskOrigin::Mention {

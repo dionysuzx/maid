@@ -71,18 +71,19 @@ async fn main() -> Result<()> {
 
     let managed = notify_ready()?;
     let poller_metrics = polling_metrics.clone();
-    let stopping = std::cell::Cell::new(false);
+    let stopping = tokio::sync::Notify::new();
     let poller = async {
-        while !stopping.get() {
+        loop {
             if updates.has_changed().unwrap_or(false) {
                 let next = updates.borrow_and_update().clone();
                 match replacement(next, &config, &worktrees, &poller_metrics) {
-                    Ok(Some((next, worker))) => {
+                    Ok(Some((next, mut worker))) => {
                         info!("waiting for active reviews before applying config");
                         maid.drain().await;
                         if updates.has_changed().unwrap_or(false) {
                             continue;
                         }
+                        worker.inherit_github_limits(&maid);
                         maid = worker;
                         config = next;
                         info!(
@@ -94,20 +95,17 @@ async fn main() -> Result<()> {
                     Err(err) => error!(error = ?err, "keeping current config"),
                 }
             }
-            match maid.run_once().await {
-                Ok(report) => {
-                    poller_metrics.record_success();
-                    info!(
-                        seen = report.seen,
-                        skipped = report.skipped,
-                        started = report.started,
-                        responded = report.responded,
-                        failed = report.failed,
-                        in_flight = report.in_flight,
-                        "poll complete"
-                    )
-                }
-                Err(err) => error!(error = ?err, "poll failed"),
+            let mut changes = updates.clone();
+            let shutdown = maid
+                .poll_until(async {
+                    tokio::select! {
+                        () = stopping.notified() => true,
+                        Ok(()) = changes.changed() => false,
+                    }
+                })
+                .await;
+            if shutdown {
+                break;
             }
         }
         maid.drain().await;
@@ -119,7 +117,7 @@ async fn main() -> Result<()> {
             if managed {
                 // Finish admitting work before draining its reservations.
                 info!("waiting for the current poll and reviews before shutdown");
-                stopping.set(true);
+                stopping.notify_one();
                 poller.await;
             }
         }

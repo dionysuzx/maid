@@ -23,6 +23,32 @@ just config  # edit it; config.example.toml documents every option
 just start   # then: just status, just logs, just stop
 ```
 
+## How quickly Maid picks up work
+
+Maid checks each repository in `auto_review_repos` directly with the bot's
+existing GitHub credentials. No GitHub App, repository changes, webhook
+receiver or admin access is needed. Maid checks open PRs, issue and PR
+conversation comments, and inline review comments. Only mentions from
+`master_accounts` qualify. The comment's last update must fall within
+`github_notification_window_hours`, including on startup.
+
+Each endpoint targets a three-second interval for the first minute after
+startup or repository activity, then five seconds while idle. Maid reuses
+GitHub's ETags and keeps the last page in memory so it can retry work when
+a review slot opens. Each listing covers the first 50 entries. Maid keeps
+checking notifications across repositories at GitHub's requested interval
+and searches for public PRs by configured author once a minute.
+
+All requests, including unchanged checks, share `github_api_requests_per_hour`.
+The default is 3600 (one request per second). Existing explicit settings
+still apply. At 1200, three requests take at least nine seconds of budget.
+A repository needs three checks per pass, or four with requested reviewers
+and `continuous_review = false`. The startup log shows `minimum_pass_seconds`
+for all configured repositories together. More repositories, API backoffs, and busy
+workers can increase latency. Once Maid finds eligible work, it prioritizes
+the checks and 👀 reaction over further discovery. The reaction indicates
+that a review slot is available and Maid is starting work.
+
 ## Deploy configuration from GitHub
 
 In a trusted repository, commit your TOML as `declarative-infra/config.toml`.

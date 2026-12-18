@@ -8,7 +8,10 @@ use crate::{
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, SecondsFormat, Utc};
-use reqwest::{Client, Method, StatusCode, Url, header::HeaderMap};
+use reqwest::{
+    Client, Method, StatusCode, Url,
+    header::{ETAG, HeaderMap, HeaderValue, IF_NONE_MATCH},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -21,7 +24,7 @@ use tracing::warn;
 
 const STARTED_REACTION: &str = "eyes";
 const HANDLED_REACTION: &str = "+1";
-pub const DEFAULT_GITHUB_API_REQUESTS_PER_HOUR: u32 = 1_200;
+pub const DEFAULT_GITHUB_API_REQUESTS_PER_HOUR: u32 = 3_600;
 pub const DEFAULT_GITHUB_NOTIFICATION_WINDOW_HOURS: u32 = 24;
 const MAX_RATE_LIMIT_RETRIES: usize = 5;
 
@@ -117,6 +120,8 @@ impl Default for GitHubApiRequestRate {
 
 #[derive(Clone)]
 pub struct GitHubRestClient {
+    #[cfg(test)]
+    pub(crate) fixture: Option<std::net::SocketAddr>,
     client: Client,
     token: String,
     traffic: GitHubTraffic,
@@ -150,6 +155,8 @@ impl GitHubRestClient {
         }
 
         Self {
+            #[cfg(test)]
+            fixture: None,
             client: builder
                 .build()
                 .expect("GitHub HTTP client configuration should be valid"),
@@ -158,6 +165,18 @@ impl GitHubRestClient {
             notifications: NotificationPolling::default(),
             notification_window,
         }
+    }
+
+    pub(crate) fn request_spacing(&self) -> Duration {
+        self.traffic.interval
+    }
+
+    /// A live configuration reload can change the pacing for future requests,
+    /// but it cannot cancel a wait already imposed on this bot.
+    pub(crate) fn inherit_limits(&mut self, previous: &Self) {
+        self.notifications = previous.notifications.clone();
+        self.traffic.backoff_until = previous.traffic.backoff_until.clone();
+        self.traffic.next_request_at = previous.traffic.next_request_at.clone();
     }
 
     async fn get<T>(&self, url: &str) -> Result<T>
@@ -205,6 +224,13 @@ impl GitHubRestClient {
         T: for<'de> Deserialize<'de>,
         B: Serialize + Sync + ?Sized,
     {
+        #[cfg(test)]
+        let url = match self.fixture {
+            Some(addr) => url.replacen("https://api.github.com", &format!("http://{addr}"), 1),
+            None => url.to_owned(),
+        };
+        #[cfg(test)]
+        let url = url.as_str();
         let method_for_error = method.clone();
         let max_retries = policy.max_retries();
         for attempt in 0..=max_retries {
@@ -234,6 +260,11 @@ impl GitHubRestClient {
 
             let status = response.status();
             let response_headers = response.headers().clone();
+            if status == StatusCode::NOT_MODIFIED && headers.contains_key(IF_NONE_MATCH) {
+                return Ok(GitHubResponse::NotModified {
+                    headers: response_headers,
+                });
+            }
             if status == StatusCode::NO_CONTENT || status == StatusCode::RESET_CONTENT {
                 let body = serde_json::from_str("null")
                     .context("failed to decode empty GitHub response")?;
@@ -519,20 +550,136 @@ impl GithubClient for GitHubRestClient {
     }
 }
 
+/// The validator and decoded first page belong to one exact URL. A 304 still
+/// leaves work to consider when all review slots were busy on the last pass.
+pub(crate) struct Listing<T> {
+    url: String,
+    etag: Option<HeaderValue>,
+    pub items: Vec<T>,
+}
+
+impl<T: PartialEq> Listing<T> {
+    fn new(url: String) -> Self {
+        Self {
+            url,
+            etag: None,
+            items: Vec::new(),
+        }
+    }
+
+    async fn refresh_from<A: for<'de> Deserialize<'de>>(
+        &mut self,
+        client: &GitHubRestClient,
+        decode: impl Fn(A) -> Result<T>,
+    ) -> Result<bool> {
+        let mut headers = HeaderMap::new();
+        if let Some(tag) = &self.etag {
+            headers.insert(IF_NONE_MATCH, tag.clone());
+        }
+        match client
+            .request::<Vec<A>, _>(
+                Method::GET,
+                &self.url,
+                Option::<&()>::None,
+                headers,
+                RateLimitPolicy::Wait,
+            )
+            .await?
+        {
+            GitHubResponse::NotModified { headers } => {
+                if let Some(tag) = headers.get(ETAG) {
+                    self.etag = Some(tag.clone());
+                }
+                Ok(false)
+            }
+            GitHubResponse::Json { body, headers } => {
+                let items = body.into_iter().map(decode).collect::<Result<Vec<_>>>()?;
+                let changed = self.items != items;
+                self.items = items;
+                self.etag = headers.get(ETAG).cloned();
+                Ok(changed)
+            }
+        }
+    }
+}
+
+impl Listing<OpenPullRequest> {
+    pub fn pulls(repo: &RepoSlug, order: OpenPullRequestOrder) -> Self {
+        Self::new(open_pull_requests_url(repo, order))
+    }
+
+    pub async fn refresh(&mut self, client: &GitHubRestClient) -> Result<bool> {
+        self.refresh_from(client, GitHubRestClient::open_pull_request_from_api)
+            .await
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CommentKind {
+    Conversation,
+    Inline,
+}
+
+impl Listing<ApiComment> {
+    pub fn comments(repo: &RepoSlug, kind: CommentKind) -> Self {
+        let path = match kind {
+            CommentKind::Conversation => "issues",
+            CommentKind::Inline => "pulls",
+        };
+        Self::new(format!(
+            "https://api.github.com/repos/{repo}/{path}/comments?sort=updated&direction=desc&per_page=50"
+        ))
+    }
+
+    pub async fn refresh(&mut self, client: &GitHubRestClient) -> Result<bool> {
+        self.refresh_from(client, Ok).await
+    }
+}
+
+impl ApiComment {
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+    pub fn author(&self) -> &str {
+        &self.user.login
+    }
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+    pub fn updated_at(&self) -> Option<DateTime<Utc>> {
+        timestamp_from_api(self.updated_at.as_deref().unwrap_or(&self.created_at))
+    }
+
+    pub async fn resolve(&self, client: &GitHubRestClient) -> Result<CommentMention> {
+        let url = self
+            .pull_request_url
+            .as_deref()
+            .or(self.issue_url.as_deref())
+            .context("comment has no parent")?;
+        let target = client
+            .target_for_subject_url(url)
+            .await?
+            .context("unknown comment parent")?;
+        Ok(comment_mention(self.clone(), &target))
+    }
+}
+
 enum GitHubResponse<T> {
+    NotModified { headers: HeaderMap },
     Json { body: T, headers: HeaderMap },
 }
 
 impl<T> GitHubResponse<T> {
     fn headers(&self) -> &HeaderMap {
         match self {
-            Self::Json { headers, .. } => headers,
+            Self::Json { headers, .. } | Self::NotModified { headers } => headers,
         }
     }
 
     fn into_json(self) -> Result<T> {
         match self {
             Self::Json { body, .. } => Ok(body),
+            Self::NotModified { .. } => bail!("expected a GitHub response body"),
         }
     }
 }
@@ -790,6 +937,43 @@ mod tests {
         assert!(!client.traffic.backoff_delay().await.is_zero());
     }
 
+    #[tokio::test]
+    async fn reloading_the_request_rate_keeps_outstanding_github_waits() {
+        let old = GitHubRestClient::new("token");
+        let mut headers = HeaderMap::new();
+        headers.insert("x-poll-interval", HeaderValue::from_static("60"));
+        old.notifications.record_headers(&headers).await;
+        old.traffic
+            .wait_for_turn(RateLimitPolicy::Wait)
+            .await
+            .unwrap();
+        old.traffic.back_off(Duration::from_secs(30)).await;
+
+        let mut new = GitHubRestClient::with_options(
+            "token",
+            None,
+            GitHubApiRequestRate::per_hour(1200).unwrap(),
+            Default::default(),
+        );
+        new.inherit_limits(&old);
+        assert_eq!(new.request_spacing(), Duration::from_secs(3));
+        assert!(!new.traffic.request_slot_delay().await.is_zero());
+        assert!(
+            new.traffic
+                .wait_for_turn(RateLimitPolicy::Skip)
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(10),
+                new.notifications.wait_until_allowed()
+            )
+            .await
+            .is_err()
+        );
+    }
+
     #[test]
     fn secondary_backoff_is_bounded_exponential() {
         assert_eq!(secondary_backoff(0), Duration::from_secs(60));
@@ -1009,6 +1193,7 @@ mod tests {
             body: "@maid-bot review".to_string(),
             html_url: html_url.to_string(),
             created_at: created_at.to_string(),
+            updated_at: None,
             user: ApiUser {
                 login: "dionysuzx".to_string(),
             },
@@ -1526,18 +1711,20 @@ struct ApiNotificationSubject {
     latest_comment_url: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct ApiComment {
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(crate) struct ApiComment {
     url: String,
     body: String,
     html_url: String,
     created_at: String,
+    #[serde(default)]
+    updated_at: Option<String>,
     user: ApiUser,
     issue_url: Option<String>,
     pull_request_url: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 struct ApiUser {
     login: String,
 }
