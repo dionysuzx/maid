@@ -9,10 +9,12 @@ use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     env,
     fs::Permissions,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    process::Output,
     sync::Arc,
     time::Duration,
 };
@@ -120,9 +122,27 @@ impl Rex {
         // Parallel reviews may race to create the first tab. Only serialize
         // discovery and creation, never the agent runs.
         let _guard = self.opening.lock().await;
+        let sessions = self.sessions().await?;
+        let label = &self.settings.session;
+        let session = sessions.find(label)?;
+        let launch = || self.launch(session, title, socket);
+        let mut output = invoke(launch()).await?;
+        if !output.status.success()
+            && let Some(id) = session
+            && window_limit(&String::from_utf8_lossy(&output.stderr))
+            && self.make_room(id).await?
+        {
+            output = invoke(launch()).await?;
+        }
+        checked(output)?;
+        info!(session = label, tab = title, "opened Rex tab");
+        Ok(())
+    }
+
+    fn launch(&self, session: Option<&str>, title: &str, socket: &Path) -> Command {
         let mut cmd = self.command();
         let label = &self.settings.session;
-        match self.sessions().await?.find(label)? {
+        match session {
             Some(id) => cmd.args(["window", "new", "-s", id, "--focus=false", title]),
             None => cmd.args(["new", label, "--window", title]),
         };
@@ -140,17 +160,82 @@ impl Rex {
             }
         }
         cmd.arg(&self.executable).arg("--rex-worker").arg(socket);
-        execute(cmd).await?;
-        info!(session = label, tab = title, "opened Rex tab");
-        Ok(())
+        cmd
+    }
+
+    async fn make_room(&self, session: &str) -> Result<bool> {
+        let mut list = self.command();
+        list.args([
+            "do",
+            "-s",
+            session,
+            "--json",
+            "-e",
+            include_str!("rex/finished.lua"),
+        ])
+        .arg(format!("sid={session}"));
+        let runs: BTreeMap<String, Finished> = serde_json::from_slice(&execute(list).await?)?;
+        let Some(((failed, _), block)) = runs
+            .iter()
+            .filter_map(|(block, run)| Some((run.priority()?, block)))
+            .min()
+        else {
+            return Ok(false);
+        };
+        let mut close = self.command();
+        close.args(["block", "close", "-s", session, block]);
+        execute(close).await?;
+        info!(
+            session,
+            block, failed, "retired finished agent to free a Rex tab"
+        );
+        Ok(true)
     }
 }
 
-async fn execute(mut cmd: Command) -> Result<Vec<u8>> {
-    let out = timeout(START_TIMEOUT, cmd.output())
+#[derive(Deserialize)]
+struct Finished {
+    pid: u32,
+    finished: String,
+    failed: bool,
+}
+
+impl Finished {
+    // Errors sort after successes. Within either group prefer the oldest
+    // completion, independent of when the run started or the window order.
+    fn priority(&self) -> Option<(bool, chrono::DateTime<chrono::FixedOffset>)> {
+        // Check the live worker too. A shell can print the same OSC status.
+        let cmd = std::fs::read(format!("/proc/{}/cmdline", self.pid)).ok()?;
+        let mut args = cmd.split(|&b| b == 0).skip(1);
+        if args.next()? != b"--rex-worker" || !args.next()?.ends_with(b"/worker.sock") {
+            return None;
+        }
+        Some((
+            self.failed,
+            chrono::DateTime::parse_from_rfc3339(&self.finished).ok()?,
+        ))
+    }
+}
+
+fn window_limit(error: &str) -> bool {
+    error
+        .split_once("limit reached: the session already has its maximum of ")
+        .and_then(|(_, tail)| tail.split_once(" windows; close one before opening another"))
+        .is_some_and(|(count, _)| count.parse::<u32>().is_ok())
+}
+
+async fn invoke(mut cmd: Command) -> Result<Output> {
+    timeout(START_TIMEOUT, cmd.output())
         .await
         .context("Rex command timed out")?
-        .context("cannot run rex")?;
+        .context("cannot run rex")
+}
+
+async fn execute(cmd: Command) -> Result<Vec<u8>> {
+    checked(invoke(cmd).await?)
+}
+
+fn checked(out: Output) -> Result<Vec<u8>> {
     ensure!(
         out.status.success(),
         "rex exited with {}: {}",
@@ -330,6 +415,22 @@ mod tests {
         assert_eq!(list.find("mai").unwrap(), None);
         assert_eq!(list.find("maid").unwrap(), Some("2"));
         assert!(list.find("maid-dev").is_err());
+    }
+
+    #[test]
+    fn only_the_session_window_limit_allows_eviction() {
+        let error = "limit reached: the session already has its maximum of 64 windows; close one before opening another";
+        assert!(window_limit(&format!(
+            "Error: {error} (status=409 code=conflict)"
+        )));
+        for invalid in [
+            error.replace("windows", "blocks"),
+            error.replace("session", "server"),
+            error.replace("64", "many"),
+            "permission denied".to_owned(),
+        ] {
+            assert!(!window_limit(&invalid));
+        }
     }
 
     #[test]

@@ -34,8 +34,8 @@ execution and requires no Rex installation.
 [rex]
 enabled = true
 session = "maid"
-cleanup_delay_seconds = 60
-failure_cleanup_delay_seconds = 600
+cleanup_delay_seconds = 43_200
+failure_cleanup_delay_seconds = 86_400
 ```
 
 Maid checks the local user socket at `$XDG_RUNTIME_DIR/rex/server.sock`
@@ -55,10 +55,18 @@ stops the agent.
 
 The worker sends the result over a private Unix socket before waiting for
 the tab to close. The delay holds no sandbox, worktree or review slot. Set
-either delay to zero for immediate closure. Anyone with access to the Rex
-session can read the displayed results. The worker uses Maid's `PATH`, `HOME`,
-`CODEX_HOME` and `CLAUDE_CONFIG_DIR`. Other environment variables come from
-the Rex server.
+either delay to zero for immediate closure. By default successful tabs stay
+for up to 12 hours and failures for up to 24 hours.
+
+When Rex reports that the session is full, Maid closes the tab for the
+oldest successful run and retries once. If no successful tab qualifies,
+Maid closes the oldest failed tab instead. Maid skips running agents,
+manually opened tabs and windows with multiple panes. If no tab qualifies,
+the new agent fails and the other agents continue.
+
+Anyone with access to the Rex session can read the displayed results. The
+worker uses Maid's `PATH`, `HOME`, `CODEX_HOME` and `CLAUDE_CONFIG_DIR`.
+Other environment variables come from the Rex server.
 
 Run `cargo test --locked --test rex -- --ignored` to exercise the integration
 with an isolated Rex server, Bubblewrap and fixture agent commands.

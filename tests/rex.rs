@@ -31,6 +31,10 @@ impl Drop for Server {
 
 impl Server {
     async fn start() -> Self {
+        Self::with_limit(64).await
+    }
+
+    async fn with_limit(limit: u32) -> Self {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let home = dir.path();
         let socket = home.join("rex.sock");
@@ -46,6 +50,7 @@ impl Server {
             .arg(format!("unix://{}", socket.display()))
             .arg("--state-dir")
             .arg(home.join("state"))
+            .arg(format!("--max-windows={limit}"))
             .arg("--log-level=error")
             .spawn()
             .expect("install rex to run this test");
@@ -305,4 +310,135 @@ async fn dropping_the_daemon_connection_stops_the_worker_and_its_sandbox() {
     .await
     .unwrap();
     workspace.remove().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires the Rex CLI and Bubblewrap with OverlayFS"]
+async fn full_session_retires_oldest_success_before_older_failures() {
+    let server = Server::with_limit(3).await;
+    let agent = server.agent(
+        &server.rex(43_200, 86_400),
+        AgentKind::Claude,
+        r#"
+if grep -q fail; then
+    echo '{"is_error": true, "result":"logged out"}'
+    exit 1
+fi
+echo '{"result":"ok"}'
+"#,
+    );
+    for n in 1..=6 {
+        let workspace = server.workspace();
+        let paths = workspace.for_agent(format!("org/repo#{n}"));
+        let fail = !matches!(n, 2 | 3);
+        let run = agent.run(&paths, if fail { "fail" } else { "pass" }).await;
+        if fail {
+            let error = run.unwrap_err();
+            assert!(error.to_string().contains("logged out"), "{error:#}");
+        } else {
+            assert_eq!(run.unwrap().response, "ok");
+        }
+        workspace.remove().await.unwrap();
+        let mut labels: Vec<_> = server
+            .tabs()
+            .into_iter()
+            .map(|tab| tab["label"].as_str().unwrap().to_owned())
+            .collect();
+        labels.sort();
+        let expected = match n {
+            1 => vec![1],
+            2 => vec![1, 2],
+            3 => vec![1, 2, 3],
+            4 => vec![1, 3, 4],
+            5 => vec![1, 4, 5],
+            _ => vec![4, 5, 6],
+        };
+        assert_eq!(
+            labels,
+            expected
+                .iter()
+                .map(|id| format!("org/repo#{id} · claude"))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the Rex CLI and Bubblewrap with OverlayFS"]
+async fn full_session_preserves_active_agents_and_manual_tabs() {
+    let server = Server::with_limit(2).await;
+    let rex = server.rex(60, 60);
+    let active = server.agent(
+        &rex,
+        AgentKind::Claude,
+        "cat >/dev/null; touch ready; exec sleep 60",
+    );
+    let (workspace, task) = server.start_run(active).await;
+    server.cli(&[
+        "window",
+        "new",
+        "-s",
+        "maid",
+        "manual",
+        "--shell=none",
+        "--",
+        "/bin/sh",
+        "-c",
+        r#"printf '\033]7501;state=done:app=maid\007'; exec sleep 60"#,
+    ]);
+    let before = server.tabs();
+    let other = server.workspace();
+    let new_agent = server.agent(&rex, AgentKind::Codex, "exit 1");
+    let err = new_agent
+        .run(&other.for_agent("org/repo#8"), "p")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("maximum of 2 windows"), "{err:#}");
+    assert_eq!(server.tabs(), before);
+    assert!(!task.is_finished());
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    server.wait_for_tabs(1).await;
+    workspace.remove().await.unwrap();
+    other.remove().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires the Rex CLI and Bubblewrap with OverlayFS"]
+async fn a_split_window_cannot_free_a_slot() {
+    let server = Server::with_limit(1).await;
+    let agent = server.agent(
+        &server.rex(60, 60),
+        AgentKind::Claude,
+        r#"cat >/dev/null
+echo '{"result":"ok"}'"#,
+    );
+    let first = server.workspace();
+    agent
+        .run(&first.for_agent("org/project#1"), "p")
+        .await
+        .unwrap();
+    first.remove().await.unwrap();
+    let original = server.tabs();
+    let block = original[0]["focused_block_id"].as_str().unwrap();
+    server.cli(&[
+        "split",
+        "-s",
+        "maid",
+        "-b",
+        block,
+        "--shell=none",
+        "--",
+        "/bin/sleep",
+        "60",
+    ]);
+    let before = server.tabs();
+    let second = server.workspace();
+    let err = agent
+        .run(&second.for_agent("org/project#2"), "p")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("maximum of 1 windows"), "{err:#}");
+    assert_eq!(server.tabs(), before);
+    second.remove().await.unwrap();
 }

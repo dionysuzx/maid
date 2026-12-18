@@ -70,8 +70,10 @@ impl RexFile {
         }
         Ok(self.enabled.then(|| RexConfig {
             session: session.to_owned(),
-            cleanup_delay_seconds: self.cleanup_delay_seconds.unwrap_or(60),
-            failure_cleanup_delay_seconds: self.failure_cleanup_delay_seconds.unwrap_or(600),
+            cleanup_delay_seconds: self.cleanup_delay_seconds.unwrap_or(12 * 60 * 60),
+            failure_cleanup_delay_seconds: self
+                .failure_cleanup_delay_seconds
+                .unwrap_or(24 * 60 * 60),
         }))
     }
 }
@@ -503,8 +505,8 @@ mod tests {
         assert_eq!(parse("enabled = false").unwrap(), None);
         let defaults = parse("enabled = true").unwrap().unwrap();
         assert_eq!(defaults.session, "maid");
-        assert_eq!(defaults.cleanup_delay_seconds, 60);
-        assert_eq!(defaults.failure_cleanup_delay_seconds, 600);
+        assert_eq!(defaults.cleanup_delay_seconds, 43_200);
+        assert_eq!(defaults.failure_cleanup_delay_seconds, 86_400);
 
         let custom = parse("enabled = true\nsession = ' reviews '\ncleanup_delay_seconds = 0\nfailure_cleanup_delay_seconds = 1").unwrap().unwrap();
         assert_eq!(custom.session, "reviews");
