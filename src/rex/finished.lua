@@ -17,7 +17,7 @@ end
 local function finished(block)
     local status = query(block, "program_status")
     for _, record in ipairs(status.records or {}) do
-        if not record.id and record.app == "maid" and record.owner
+        if (not record.id or record.id == "maid-review") and record.app == "maid" and record.owner
             and (record.state == "done" or record.state == "error") then
             local child = query(block, "process").child
             if child and child.pid == record.owner.pid then

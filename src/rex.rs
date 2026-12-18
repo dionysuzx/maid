@@ -1,8 +1,10 @@
-//! A Rex tab runs the same agent as the direct path. The daemon owns the
-//! checkout and scratch lock. Its socket is also the worker's lifetime signal.
+//! A Rex tab runs the same agent as the direct path. Its private socket
+//! delivers one answer, then the tab can continue independently.
+mod terminal;
 use crate::{
-    agent::{Agent, AgentLabel, AgentRun, local_agent},
+    agent::{Agent, AgentKind, AgentLabel, AgentRun, local_agent},
     config::{AgentConfig, RexConfig},
+    sandbox::AgentSandbox,
     workspace::AgentWorkspace,
 };
 use anyhow::{Context, Result, ensure};
@@ -11,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     env,
-    fs::Permissions,
+    fs::{File, Permissions},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Output,
@@ -175,10 +177,21 @@ impl Rex {
         ])
         .arg(format!("sid={session}"));
         let runs: BTreeMap<String, Finished> = serde_json::from_slice(&execute(list).await?)?;
-        let Some(((failed, _), block)) = runs
+        let mut candidates: Vec<_> = runs
             .iter()
-            .filter_map(|(block, run)| Some((run.priority()?, block)))
-            .min()
+            .filter_map(|(block, run)| Some((run.priority()?, block, run.pid)))
+            .collect();
+        candidates.sort_unstable();
+        // Take the same lock as the first user keystroke. The status
+        // snapshot alone cannot tell whether a takeover raced this query.
+        let Some((failed, block, _eviction)) =
+            candidates
+                .into_iter()
+                .find_map(|((failed, _), block, pid)| {
+                    let lock = File::open(format!("/proc/{pid}")).ok()?;
+                    lock.try_lock().ok()?;
+                    Some((failed, block, lock))
+                })
         else {
             return Ok(false);
         };
@@ -332,27 +345,91 @@ pub async fn worker(path: PathBuf) -> Result<()> {
     let Some(reply) = run_job(&job, &mut stream, started).await else {
         return Ok(());
     };
+    drop(job.prompt);
+    let delay = Duration::from_secs(
+        if reply.is_ok() {
+            job.success_seconds
+        } else {
+            job.failure_seconds
+        }
+        .into(),
+    );
+    let kind = job.agent.kind;
+    // Secure storage before returning the review. The daemon cleans up as
+    // soon as it reads EOF. Failure to resume must never lose the review.
+    let handoff = reply
+        .as_ref()
+        .ok()
+        .and_then(|run| run.session_id.as_deref())
+        .filter(|id| !delay.is_zero() && resumable(kind, id))
+        .map(|id| job.workspace.retain().map(|guard| (guard, id.to_owned())));
     stream
         .get_mut()
         .write_all(&serde_json::to_vec(&reply)?)
         .await?;
     stream.get_mut().shutdown().await?;
     drop(stream);
-    let kind = job.agent.kind;
-    let delay = if reply.is_ok() {
-        job.success_seconds
-    } else {
-        job.failure_seconds
-    };
-    drop(job);
     show_result(kind, reply, started.elapsed().as_secs());
-    // Only the tab stays alive. The daemon is free to clean up and post
-    // even if it restarts before the timer expires.
-    if delay > 0 {
-        println!("Closing tab in {delay}s");
-        sleep(Duration::from_secs(delay.into())).await;
+    if delay.is_zero() {
+        return Ok(());
     }
+    let close_at = Instant::now() + delay;
+    match handoff {
+        Some(Ok((_guard, id))) => {
+            println!(
+                "Opening {kind} in the reviewed checkout. Type to keep this tab.
+This workspace is temporary. Export changes before exiting."
+            );
+            match resume(&job.agent, &job.workspace, &id, delay).await {
+                Ok(()) => return Ok(()),
+                Err(error) => eprintln!("Could not continue {kind}: {error:#}"),
+            }
+        }
+        Some(Err(error)) => eprintln!("Could not retain checkout: {error}"),
+        None => {}
+    }
+    println!(
+        "Closing tab in {}s",
+        close_at.saturating_duration_since(Instant::now()).as_secs()
+    );
+    tokio::time::sleep_until(close_at).await;
     Ok(())
+}
+
+// Both CLIs return UUIDs. Never interpret an empty value, flag or session
+// name as a request to open another conversation.
+fn resumable(kind: AgentKind, id: &str) -> bool {
+    matches!(kind, AgentKind::Codex | AgentKind::Claude)
+        && id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+async fn resume(
+    agent: &AgentConfig,
+    workspace: &AgentWorkspace,
+    id: &str,
+    delay: Duration,
+) -> Result<()> {
+    let kind = agent.kind;
+    let mut cmd = AgentSandbox::for_agent(kind)?.interactive(workspace, &agent.bin);
+    match kind {
+        AgentKind::Codex => cmd.args([
+            "--ask-for-approval",
+            "on-request",
+            "--sandbox",
+            "workspace-write",
+            "resume",
+            "--include-non-interactive",
+            "--all",
+            id,
+        ]),
+        AgentKind::Claude => cmd.args(["--permission-mode", "manual", "--resume", id]),
+        AgentKind::Antigravity => anyhow::bail!("no interactive handoff for {kind}"),
+    };
+    terminal::run(cmd, delay).await
 }
 
 // EOF means the daemon cancelled this run or exited. Dropping the pending
@@ -364,9 +441,9 @@ async fn run_job(job: &Job, stream: &mut BufReader<UnixStream>, started: Instant
         printable(&job.workspace.target),
         printable(&agent.label().to_string())
     );
-    // OSC 7501, the Rex Program Status Protocol. Only fixed strings enter
-    // the control sequences, never terminal output from an agent.
-    println!("\x1b]7501;state=working:app=maid\x07Running in Bubblewrap\n");
+    // Keep our own OSC 7501 record. A native CLI can replace the default
+    // record on startup, while the tab is still eligible for eviction.
+    println!("\x1b]7501;state=working:app=maid:id=maid-review\x07Running in Bubblewrap\n");
     let mut probe = [0u8; 1];
     let mut run = std::pin::pin!(agent.run(&job.workspace, &job.prompt));
     let result = loop {
@@ -383,7 +460,7 @@ fn show_result(kind: crate::agent::AgentKind, reply: Reply, elapsed: u64) {
     match reply {
         Ok(run) => {
             println!(
-                "\x1b]7501;state=done:app=maid\x07{}\n\nCompleted in {elapsed}s",
+                "\x1b]7501;state=done:app=maid:id=maid-review\x07{}\n\nCompleted in {elapsed}s",
                 printable(&run.response)
             );
             if let Some(id) = run.session_id {
@@ -391,7 +468,7 @@ fn show_result(kind: crate::agent::AgentKind, reply: Reply, elapsed: u64) {
             }
         }
         Err(error) => println!(
-            "\x1b]7501;state=error:app=maid\x07Failed after {elapsed}s\n{}",
+            "\x1b]7501;state=error:app=maid:id=maid-review\x07Failed after {elapsed}s\n{}",
             printable(&error)
         ),
     }
@@ -400,6 +477,24 @@ fn show_result(kind: crate::agent::AgentKind, reply: Reply, elapsed: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_only_exact_session_ids_for_supported_agents() {
+        let id = "01a289ae-0a6c-7983-a1c9-2971f267f0ae";
+        for kind in [AgentKind::Claude, AgentKind::Codex] {
+            assert!(resumable(kind, id));
+            for invalid in [
+                "",
+                "--last",
+                &id[1..],
+                &id.replace('-', "0"),
+                &id.replace('a', "x"),
+            ] {
+                assert!(!resumable(kind, invalid));
+            }
+        }
+        assert!(!resumable(AgentKind::Antigravity, id));
+    }
 
     #[test]
     fn select_only_an_unambiguous_exact_session_label() {

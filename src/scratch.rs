@@ -1,10 +1,10 @@
 //! Bubblewrap's writable overlay directories must be outside the lower
 //! directories (in particular, outside $HOME). All Maid instances of this
 //! user share one private directory on /var/tmp, independent of git_dir.
-use crate::workspace::remove_tree;
+use crate::workspace::remove_unlocked;
 use rustix::{fs::statfs, process::geteuid};
 use std::{
-    fs::{self, File, TryLockError},
+    fs::{self, File},
     io,
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -42,7 +42,7 @@ fn verify_private(path: &Path, uid: u32) -> io::Result<()> {
 #[derive(Debug)]
 pub(crate) struct Scratch {
     dir: PathBuf,
-    _lock: File,
+    lock: File,
 }
 
 impl Scratch {
@@ -59,14 +59,24 @@ impl Scratch {
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(parent)?;
         let lock = File::open(dir.path())?;
-        lock.lock()?;
+        lock.lock_shared()?;
         drop(pool_lock);
         for name in ["tmp", "var-tmp", "home", "home-work", "repo", "repo-work"] {
             fs::create_dir(dir.path().join(name))?;
         }
         Ok(Self {
             dir: dir.keep(),
-            _lock: lock,
+            lock,
+        })
+    }
+
+    // A second owner must join before the first releases the run.
+    pub fn share(dir: &Path) -> io::Result<Self> {
+        let lock = File::open(dir)?;
+        lock.try_lock_shared()?;
+        Ok(Self {
+            dir: dir.to_owned(),
+            lock,
         })
     }
 
@@ -79,7 +89,7 @@ impl Scratch {
 // would leak files even on a successful startup probe.
 impl Drop for Scratch {
     fn drop(&mut self) {
-        if let Err(err) = remove_tree(&self.dir) {
+        if let Err(err) = self.lock.unlock().and_then(|()| remove_unlocked(&self.dir)) {
             warn!(path = %self.dir.display(), error = ?err, "failed to remove sandbox storage; startup will retry");
         }
     }
@@ -103,22 +113,13 @@ fn reap_in(parent: &Path) -> io::Result<()> {
             continue;
         }
         let path = entry.path();
-        if let Err(err) = reap_run(&path)
+        if let Err(err) = remove_unlocked(&path)
             && err.kind() != io::ErrorKind::NotFound
         {
             warn!(path = %path.display(), error = ?err, "could not reclaim abandoned sandbox");
         }
     }
     Ok(())
-}
-
-fn reap_run(path: &Path) -> io::Result<()> {
-    let lock = File::open(path)?;
-    match lock.try_lock() {
-        Ok(()) => remove_tree(path),
-        Err(TryLockError::WouldBlock) => Ok(()),
-        Err(TryLockError::Error(err)) => Err(err),
-    }
 }
 
 #[cfg(test)]
@@ -182,6 +183,19 @@ for i in range(1100):
         assert!(status.success());
         reap_in(pool.path()).unwrap();
         assert!(!stale.exists());
+    }
+
+    #[test]
+    fn restart_preserves_scratch_until_the_last_worker_leaves() {
+        let parent = tempfile::tempdir().unwrap();
+        let daemon = Scratch::in_pool(parent.path()).unwrap();
+        let path = daemon.path().to_owned();
+        let worker = Scratch::share(&path).unwrap();
+        drop(daemon);
+        reap_in(parent.path()).unwrap();
+        assert!(path.join("tmp").exists());
+        drop(worker);
+        assert!(!path.exists());
     }
 
     #[test]

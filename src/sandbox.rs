@@ -53,7 +53,7 @@ impl AgentSandbox {
     pub async fn check(&self) -> Result<()> {
         let scratch = Scratch::create().context("cannot allocate sandbox storage in /var/tmp")?;
         let output = self
-            .bubblewrap(scratch.path())
+            .bubblewrap(scratch.path(), Command::new("bwrap"))
             .args(["--chdir", "/", "--", "/bin/true"])
             .output()
             .await
@@ -67,8 +67,7 @@ impl AgentSandbox {
         Ok(())
     }
 
-    fn bubblewrap(&self, disk: &Path) -> Command {
-        let mut command = Command::new("bwrap");
+    fn bubblewrap(&self, disk: &Path, mut command: Command) -> Command {
         command
             .kill_on_drop(true)
             .args(["--die-with-parent", "--unshare-pid", "--unshare-ipc"])
@@ -98,8 +97,30 @@ impl AgentSandbox {
     }
 
     pub fn command(&self, workspace: &AgentWorkspace, program: &str) -> Command {
-        let mut command = self.bubblewrap(&workspace.scratch);
+        let mut command = self.agent_command(workspace, program, Command::new("bwrap"));
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    /// Give the native CLI a controlling terminal separate from the Rex
+    /// worker. setsid execs bwrap, preserving --die-with-parent.
+    pub(crate) fn interactive(&self, workspace: &AgentWorkspace, program: &str) -> Command {
+        let mut launcher = Command::new("/usr/bin/setsid");
+        launcher.args(["--ctty", "bwrap"]);
+        self.agent_command(workspace, program, launcher)
+    }
+
+    fn agent_command(
+        &self,
+        workspace: &AgentWorkspace,
+        program: &str,
+        launcher: Command,
+    ) -> Command {
         let disk = &workspace.scratch;
+        let mut command = self.bubblewrap(disk, launcher);
         // Keep both sides of the linked worktree at their original absolute
         // paths. Git can write its index and refs without changing the cache.
         command
@@ -123,10 +144,7 @@ impl AgentSandbox {
             .arg("--chdir")
             .arg(workspace.checkout())
             .arg("--")
-            .arg(program)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .arg(program);
         command
     }
 }
