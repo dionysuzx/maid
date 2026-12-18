@@ -34,6 +34,7 @@ execution and requires no Rex installation.
 [rex]
 enabled = true
 session = "maid"
+trust_auto_review_repos = false
 cleanup_delay_seconds = 43_200
 failure_cleanup_delay_seconds = 86_400
 ```
@@ -59,6 +60,19 @@ Claude's manual permission mode or Codex's workspace-write sandbox with
 on-request approvals. The CLI may ask you to trust a new checkout or sign
 in. Maid posts only the original answer and releases the review slot
 without waiting for the interactive session.
+
+To skip the folder trust prompt for repositories you control, set
+`rex.trust_auto_review_repos = true`. This uses the current `auto_review_repos`
+list for both reviews and mentions. Issues use the default branch. For PRs,
+GitHub must report matching source and destination repository IDs. Forks,
+unknown sources and unlisted repositories keep the CLI's normal trust checks.
+
+Enable this only if you trust the people who can push to those repositories.
+Project settings can run code on startup. Adding a repository to
+`auto_review_repos` also grants it this trust for future sessions. The worker
+mounts a private read-only settings copy just for the resumed CLI. Changes to
+that file won't persist. Session history and login storage stay writable.
+If Maid can't prepare the copy, the CLI handles trust as usual.
 
 An untouched tab expires after 12 hours by default. **Your first keystroke
 keeps the tab until you exit the CLI or close the tab.** The interactive

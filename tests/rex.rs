@@ -123,6 +123,7 @@ impl Server {
     fn rex(&self, success: u32, failure: u32) -> Arc<Rex> {
         Rex::local(
             RexConfig {
+                trusted_repositories: Vec::new(),
                 session: "maid".into(),
                 cleanup_delay_seconds: success,
                 failure_cleanup_delay_seconds: failure,

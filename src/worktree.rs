@@ -284,6 +284,7 @@ mod tests {
             api_url: "https://api.github.com/repos/o/r/pulls/46".to_string(),
             html_url: "https://github.com/o/r/pull/46".to_string(),
             clone_url: "https://github.com/o/r.git".to_string(),
+            head_from_base_repo: true,
             head: CommitSha::parse(&"a".repeat(40)).unwrap(),
         }
     }
@@ -307,6 +308,28 @@ mod tests {
 
     fn issue_target(owner: &str, repo: &str) -> WorkTarget {
         WorkTarget::Issue(issue(owner, repo))
+    }
+
+    #[test]
+    fn trust_requires_known_source_and_an_exact_repository_match() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = Workspace::for_test(temp.path());
+        let allowed = [crate::domain::RepoSlug::parse("Org/Repo").unwrap()];
+        for target in [pr_target("org", "Repo"), issue_target("ORG", "repo")] {
+            let paths = workspace.for_target(&target);
+            assert!(paths.trusted_by(&allowed));
+            assert!(!paths.trusted_by(&[]));
+        }
+        let mut fork = pr("Org", "Repo");
+        fork.head_from_base_repo = false;
+        for target in [
+            WorkTarget::PullRequest(fork),
+            pr_target("org", "repo2"),
+            issue_target("else", "repo"),
+        ] {
+            assert!(!workspace.for_target(&target).trusted_by(&allowed));
+        }
+        assert!(!workspace.for_agent("Org/Repo#46").trusted_by(&allowed));
     }
 
     fn run_git(cwd: &Path, args: &[&str]) -> String {

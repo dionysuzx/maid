@@ -832,6 +832,27 @@ mod tests {
     }
 
     #[test]
+    fn a_fork_or_unavailable_head_is_never_a_same_repository_checkout() {
+        for (base, head, same) in [
+            (Some(1), Some(1), true),
+            (Some(1), Some(2), false),
+            (Some(1), None, false),
+            (None, Some(1), false),
+            (None, None, false),
+            (Some(0), Some(0), false),
+        ] {
+            let mut pr: serde_json::Value =
+                serde_json::from_str(PULL_REQUEST_WITH_REVIEWERS_FIXTURE).unwrap();
+            pr["base"]["repo"]["id"] = serde_json::json!(base);
+            pr["head"]["repo"] = serde_json::json!(head.map(|id| serde_json::json!({"id": id})));
+            let open =
+                GitHubRestClient::open_pull_request_from_api(serde_json::from_value(pr).unwrap())
+                    .unwrap();
+            assert_eq!(open.pull_request.head_from_base_repo, same);
+        }
+    }
+
+    #[test]
     fn reads_requested_reviewers_from_a_pull_request_list_payload() {
         let open = GitHubRestClient::open_pull_request_from_api(
             serde_json::from_str(PULL_REQUEST_WITH_REVIEWERS_FIXTURE).unwrap(),
@@ -1138,6 +1159,7 @@ mod tests {
 
     fn api_repo(visibility: Option<ApiRepoVisibility>) -> ApiRepo {
         ApiRepo {
+            id: None,
             name: "r".to_string(),
             clone_url: "https://github.com/o/r.git".to_string(),
             owner: Some(ApiUser {
@@ -1284,6 +1306,11 @@ impl GitHubRestClient {
             html_url: pr.html_url,
             clone_url: pr.base.repo.clone_url,
             head: CommitSha::parse(&pr.head.sha)?,
+            head_from_base_repo: pr
+                .head
+                .repo
+                .and_then(|repo| repo.id)
+                .is_some_and(|id| id != 0 && Some(id) == pr.base.repo.id),
         };
         let created_at = timestamp_from_api(&pr.created_at);
         let updated_at = timestamp_from_api(&pr.updated_at);
@@ -1589,6 +1616,12 @@ struct ApiPullRequest {
 #[derive(Debug, Deserialize)]
 struct ApiCommitRef {
     sha: String,
+    repo: Option<ApiHeadRepo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiHeadRepo {
+    id: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1614,6 +1647,7 @@ struct ApiPullRequestBase {
 
 #[derive(Debug, Deserialize)]
 struct ApiRepo {
+    id: Option<u64>,
     name: String,
     clone_url: String,
     owner: Option<ApiUser>,

@@ -266,6 +266,8 @@ struct RexAgent {
 
 #[derive(Serialize, Deserialize)]
 struct Job {
+    #[serde(default)]
+    trust_workspace: bool,
     agent: AgentConfig,
     workspace: AgentWorkspace,
     prompt: String,
@@ -298,6 +300,7 @@ impl Agent for RexAgent {
         drop(listener);
         drop(dir);
         let job = Job {
+            trust_workspace: workspace.trusted_by(&self.rex.settings.trusted_repositories),
             agent: self.config.clone(),
             workspace: workspace.clone(),
             prompt: prompt.to_owned(),
@@ -380,7 +383,7 @@ pub async fn worker(path: PathBuf) -> Result<()> {
                 "Opening {kind} in the reviewed checkout. Type to keep this tab.
 This workspace is temporary. Export changes before exiting."
             );
-            match resume(&job.agent, &job.workspace, &id, delay).await {
+            match resume(&job.agent, &job.workspace, &id, delay, job.trust_workspace).await {
                 Ok(()) => return Ok(()),
                 Err(error) => eprintln!("Could not continue {kind}: {error:#}"),
             }
@@ -412,9 +415,14 @@ async fn resume(
     workspace: &AgentWorkspace,
     id: &str,
     delay: Duration,
+    trust_workspace: bool,
 ) -> Result<()> {
     let kind = agent.kind;
-    let mut cmd = AgentSandbox::for_agent(kind)?.interactive(workspace, &agent.bin);
+    let mut cmd = AgentSandbox::for_agent(kind)?.interactive(
+        workspace,
+        &agent.bin,
+        trust_workspace.then_some(kind),
+    );
     match kind {
         AgentKind::Codex => cmd.args([
             "--ask-for-approval",

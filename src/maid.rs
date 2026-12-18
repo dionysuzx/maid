@@ -941,7 +941,7 @@ where
     ) -> Result<AgentRun> {
         let label = agent.label();
         let worktree = self.worktrees.prepare(target).await?;
-        let workspace = worktree.for_agent(format!("{}#{}", target.repo_key(), target.number()));
+        let workspace = worktree.for_target(target);
         let run = agent.run(&workspace, prompt).await;
         if let Err(err) = self.worktrees.cleanup(worktree).await {
             warn!(error = ?err, "failed to clean up worktree; startup removes leftovers");
@@ -1830,6 +1830,7 @@ mod tests {
             api_url: format!("https://api.github.com/repos/o/r/pulls/{number}"),
             html_url: format!("https://github.com/o/r/pull/{number}"),
             clone_url: "https://github.com/o/r.git".to_string(),
+            head_from_base_repo: true,
             head: sha(&format!("{number:x}")),
         }
     }

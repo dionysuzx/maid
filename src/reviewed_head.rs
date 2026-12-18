@@ -150,6 +150,7 @@ mod tests {
             api_url: "https://api.github.com/repos/o/r/pulls/1".to_string(),
             html_url: "https://github.com/o/r/pull/1".to_string(),
             clone_url: "https://github.com/o/r.git".to_string(),
+            head_from_base_repo: true,
             head: CommitSha::parse(&digit.to_string().repeat(40)).unwrap(),
         }
     }

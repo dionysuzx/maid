@@ -267,6 +267,8 @@ pub struct PullRequest {
     pub html_url: String,
     pub clone_url: String,
     pub head: CommitSha,
+    /// True only when GitHub identifies the same repository on both sides.
+    pub head_from_base_repo: bool,
 }
 
 impl PullRequest {

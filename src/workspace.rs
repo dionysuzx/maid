@@ -1,4 +1,7 @@
-use crate::scratch::Scratch;
+use crate::{
+    domain::{RepoSlug, WorkTarget},
+    scratch::Scratch,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, TryLockError},
@@ -13,12 +16,21 @@ use std::{
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentWorkspace {
     pub target: String,
+    // Only the daemon decides whether this source is eligible for trust.
+    #[serde(skip)]
+    source_repository: Option<RepoSlug>,
     root: PathBuf,
     repo: PathBuf,
     pub(crate) scratch: PathBuf,
 }
 
 impl AgentWorkspace {
+    pub(crate) fn trusted_by(&self, allowed: &[RepoSlug]) -> bool {
+        self.source_repository
+            .as_ref()
+            .is_some_and(|repo| allowed.contains(repo))
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -111,10 +123,24 @@ impl Workspace {
     pub fn for_agent(&self, target: impl Into<String>) -> AgentWorkspace {
         AgentWorkspace {
             target: target.into(),
+            source_repository: None,
             root: self.root.clone(),
             repo: self.repo.clone(),
             scratch: self.scratch.path().to_owned(),
         }
+    }
+
+    pub fn for_target(&self, target: &WorkTarget) -> AgentWorkspace {
+        let mut workspace = self.for_agent(format!("{}#{}", target.repo_key(), target.number()));
+        // Issues use the default branch. For a PR, the base alone says
+        // nothing about who controls the commit being checked out.
+        workspace.source_repository = match target {
+            WorkTarget::PullRequest(pr) if !pr.head_from_base_repo => None,
+            WorkTarget::PullRequest(_) | WorkTarget::Issue(_) => {
+                RepoSlug::parse(&target.repo_key()).ok()
+            }
+        };
+        workspace
     }
 
     pub async fn remove(self) -> io::Result<()> {

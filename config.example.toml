@@ -53,6 +53,10 @@ metrics_bind_address = "127.0.0.1:9464"
 [rex]
 enabled = false
 session = "maid"
+# Optionally trust auto_review_repos in resumed CLI sessions. Only default
+# branches and PRs from the same repository qualify. Adding a repository to
+# auto_review_repos then also allows its project settings to run at startup.
+trust_auto_review_repos = false
 cleanup_delay_seconds = 43_200
 failure_cleanup_delay_seconds = 86_400
 

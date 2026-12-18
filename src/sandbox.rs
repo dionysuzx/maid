@@ -1,3 +1,4 @@
+mod trust;
 use crate::{agent::AgentKind, scratch::Scratch, workspace::AgentWorkspace};
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -97,7 +98,7 @@ impl AgentSandbox {
     }
 
     pub fn command(&self, workspace: &AgentWorkspace, program: &str) -> Command {
-        let mut command = self.agent_command(workspace, program, Command::new("bwrap"));
+        let mut command = self.agent_command(workspace, program, Command::new("bwrap"), None);
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -107,10 +108,15 @@ impl AgentSandbox {
 
     /// Give the native CLI a controlling terminal separate from the Rex
     /// worker. setsid execs bwrap, preserving --die-with-parent.
-    pub(crate) fn interactive(&self, workspace: &AgentWorkspace, program: &str) -> Command {
+    pub(crate) fn interactive(
+        &self,
+        workspace: &AgentWorkspace,
+        program: &str,
+        trusted: Option<AgentKind>,
+    ) -> Command {
         let mut launcher = Command::new("/usr/bin/setsid");
         launcher.args(["--ctty", "bwrap"]);
-        self.agent_command(workspace, program, launcher)
+        self.agent_command(workspace, program, launcher, trusted)
     }
 
     fn agent_command(
@@ -118,9 +124,15 @@ impl AgentSandbox {
         workspace: &AgentWorkspace,
         program: &str,
         launcher: Command,
+        trusted: Option<AgentKind>,
     ) -> Command {
         let disk = &workspace.scratch;
         let mut command = self.bubblewrap(disk, launcher);
+        if let Some(kind) = trusted
+            && let Err(error) = self.mount_trust(&mut command, workspace, kind)
+        {
+            eprintln!("Using native {kind} trust prompt: {error}");
+        }
         // Keep both sides of the linked worktree at their original absolute
         // paths. Git can write its index and refs without changing the cache.
         command
@@ -210,6 +222,64 @@ mod tests {
             error.to_string().contains("Bubblewrap could not start"),
             "{error}"
         );
+    }
+
+    #[tokio::test]
+    async fn only_the_resumed_process_sees_the_private_trust_setting() {
+        for (kind, dir, file, original, marker) in [
+            (
+                AgentKind::Codex,
+                ".codex",
+                "config.toml",
+                "model = 'test'",
+                "trust_level",
+            ),
+            (
+                AgentKind::Claude,
+                ".claude",
+                ".claude.json",
+                "{}",
+                "hasTrustDialogAccepted",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().join("home");
+            let state = home.join(dir);
+            fs::create_dir_all(&state).unwrap();
+            let config = state.join(file);
+            fs::write(&config, original).unwrap();
+            let workspace = Workspace::for_test(tmp.path());
+            let paths = workspace.for_agent("test");
+            let sandbox = AgentSandbox::new(home, state.clone()).unwrap();
+            for trusted in [None, Some(kind), None] {
+                let output = sandbox.agent_command(&paths, "sh", Command::new("bwrap"), trusted)
+                    .args(["-ec", r#"echo ok > "$2/session"; cat "$1"; if [ "$3" = yes ]; then ! echo bad >> "$1"; fi"#, "test"])
+                    .arg(&config).arg(&state)
+                    .arg(if trusted.is_some() { "yes" } else { "no" })
+                    .output().await.unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let seen = String::from_utf8(output.stdout).unwrap();
+                if trusted.is_some() {
+                    let project = if kind == AgentKind::Codex {
+                        paths.checkout()
+                    } else {
+                        paths.repo().to_owned()
+                    };
+                    assert!(
+                        seen.contains(marker) && seen.contains(project.to_str().unwrap()),
+                        "{seen}"
+                    );
+                } else {
+                    assert_eq!(seen, original);
+                }
+                assert_eq!(fs::read_to_string(&config).unwrap(), original);
+                assert_eq!(fs::read_to_string(state.join("session")).unwrap(), "ok\n");
+            }
+        }
     }
 
     #[tokio::test]

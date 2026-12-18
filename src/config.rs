@@ -45,6 +45,7 @@ pub struct Config {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RexConfig {
+    pub trusted_repositories: Vec<RepoSlug>,
     pub session: String,
     pub cleanup_delay_seconds: u32,
     pub failure_cleanup_delay_seconds: u32,
@@ -53,6 +54,8 @@ pub struct RexConfig {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RexFile {
+    #[serde(default)]
+    trust_auto_review_repos: bool,
     enabled: bool,
     session: Option<String>,
     cleanup_delay_seconds: Option<u32>,
@@ -60,7 +63,7 @@ struct RexFile {
 }
 
 impl RexFile {
-    fn resolve(self) -> Result<Option<RexConfig>> {
+    fn resolve(self, auto_review_repos: &[RepoSlug]) -> Result<Option<RexConfig>> {
         let session = self.session.unwrap_or_else(|| "maid".to_owned());
         let session = session.trim();
         if session.is_empty() || session.starts_with('-') || session.chars().any(char::is_control) {
@@ -69,6 +72,11 @@ impl RexFile {
             );
         }
         Ok(self.enabled.then(|| RexConfig {
+            trusted_repositories: if self.trust_auto_review_repos {
+                auto_review_repos.to_vec()
+            } else {
+                Vec::new()
+            },
             session: session.to_owned(),
             cleanup_delay_seconds: self.cleanup_delay_seconds.unwrap_or(12 * 60 * 60),
             failure_cleanup_delay_seconds: self
@@ -171,7 +179,11 @@ impl Config {
             .map(|value| value.parse::<IpAddr>())
             .transpose()
             .context("github_api_ip must be an IPv4 or IPv6 address")?;
-        let rex = file.rex.map(RexFile::resolve).transpose()?.flatten();
+        let rex = file
+            .rex
+            .map(|rex| rex.resolve(&auto_review_repos))
+            .transpose()?
+            .flatten();
         let github_token = token_for(&bot_login)?;
         let metrics_bind_address = file
             .metrics_bind_address
@@ -500,11 +512,19 @@ mod tests {
         let parse = |section: &str| -> Result<Option<RexConfig>> {
             let input = format!("[rex]\n{section}");
             let file: ConfigFile = toml::from_str(&input)?;
-            file.rex.unwrap().resolve()
+            file.rex.unwrap().resolve(&[RepoSlug::parse("Org/Repo")?])
         };
         assert_eq!(parse("enabled = false").unwrap(), None);
         let defaults = parse("enabled = true").unwrap().unwrap();
         assert_eq!(defaults.session, "maid");
+        assert!(defaults.trusted_repositories.is_empty());
+        let listed = parse("enabled = true\ntrust_auto_review_repos = true")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            listed.trusted_repositories,
+            [RepoSlug::parse("org/repo").unwrap()]
+        );
         assert_eq!(defaults.cleanup_delay_seconds, 43_200);
         assert_eq!(defaults.failure_cleanup_delay_seconds, 86_400);
 
@@ -513,6 +533,8 @@ mod tests {
         assert_eq!(custom.cleanup_delay_seconds, 0);
         assert_eq!(custom.failure_cleanup_delay_seconds, 1);
         for invalid in [
+            "trust_auto_review_repos = 'true'",
+            "trust_auto_review_repos = ['org/repo']",
             "session = ' '",
             "session = '-x'",
             r#"session = "a\nb""#,
@@ -524,6 +546,37 @@ mod tests {
             assert!(
                 parse(&format!("enabled = true\n{invalid}")).is_err(),
                 "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn rex_trust_tracks_the_explicit_auto_review_repository_list() {
+        let example = include_str!("../config.example.toml")
+            .replace("enabled = false", "enabled = true")
+            .replace(
+                "trust_auto_review_repos = false",
+                "trust_auto_review_repos = true",
+            );
+        for repos in ["[]", "['Org/Repo', 'org/repo', 'Another/Project']"] {
+            let raw = example.replace(
+                r#"auto_review_repos = ["your-name/maid"]"#,
+                &format!("auto_review_repos = {repos}"),
+            );
+            let config = Config::resolve(
+                toml::from_str(&raw).unwrap(),
+                "/tmp/maid".into(),
+                Path::new("config.toml"),
+                |_| Ok("token".into()),
+            )
+            .unwrap();
+            assert_eq!(
+                config.rex.unwrap().trusted_repositories,
+                config.auto_review_repos
+            );
+            assert_eq!(
+                config.auto_review_repos.len(),
+                if repos == "[]" { 0 } else { 2 }
             );
         }
     }
