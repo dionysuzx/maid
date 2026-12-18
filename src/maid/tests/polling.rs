@@ -7,26 +7,48 @@ use tokio::net::TcpListener;
 async fn serve(listener: TcpListener, mut respond: impl FnMut(&str, &str, &str) -> String) {
     loop {
         let (stream, _) = listener.accept().await.unwrap();
-        let mut stream = BufReader::new(stream);
-        let mut headers = String::new();
-        while !headers.ends_with("\r\n\r\n") {
-            assert_ne!(stream.read_line(&mut headers).await.unwrap(), 0);
+        // poll_until can drop a request at any point during shutdown.
+        if let Err(err) = serve_request(stream, &mut respond).await {
+            use std::io::ErrorKind;
+            assert!(
+                matches!(
+                    err.kind(),
+                    ErrorKind::ConnectionReset
+                        | ErrorKind::BrokenPipe
+                        | ErrorKind::UnexpectedEof
+                        | ErrorKind::ConnectionAborted
+                ),
+                "{err}"
+            );
         }
-        let length = headers
-            .lines()
-            .find_map(|line| line.strip_prefix("content-length: "))
-            .map_or(0, |size| size.parse().unwrap());
-        let mut body = vec![0; length];
-        stream.read_exact(&mut body).await.unwrap();
-        let request = headers
-            .lines()
-            .next()
-            .unwrap()
-            .strip_suffix(" HTTP/1.1")
-            .unwrap();
-        let response = respond(request, &headers, std::str::from_utf8(&body).unwrap());
-        stream.write_all(response.as_bytes()).await.unwrap();
     }
+}
+
+async fn serve_request(
+    stream: tokio::net::TcpStream,
+    respond: &mut impl FnMut(&str, &str, &str) -> String,
+) -> std::io::Result<()> {
+    let mut stream = BufReader::new(stream);
+    let mut headers = String::new();
+    while !headers.ends_with("\r\n\r\n") {
+        if stream.read_line(&mut headers).await? == 0 {
+            return Ok(());
+        }
+    }
+    let length = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length: "))
+        .map_or(0, |size| size.parse().unwrap());
+    let mut body = vec![0; length];
+    stream.read_exact(&mut body).await?;
+    let request = headers
+        .lines()
+        .next()
+        .unwrap()
+        .strip_suffix(" HTTP/1.1")
+        .unwrap();
+    let response = respond(request, &headers, std::str::from_utf8(&body).unwrap());
+    stream.write_all(response.as_bytes()).await
 }
 
 fn ok(headers: &str, body: impl ToString) -> String {
@@ -89,6 +111,7 @@ async fn conditional_get_keeps_last_good_page_and_replaces_or_clears_its_validat
 fn pull() -> serde_json::Value {
     json!({
         "url":"https://api.github.com/repos/o/r/pulls/1",
+        "state":"open",
         "html_url":"https://github.com/o/r/pull/1",
         "user":{"login":"dionysuzx"}, "number":1,
         "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z",
@@ -258,7 +281,7 @@ async fn repository_pages_retry_after_capacity_returns_during_the_notification_w
         log.iter()
             .filter(|s| *s == "GET /repos/o/r/pulls/1")
             .count(),
-        3
+        4
     );
     assert_eq!(agent.prompts().len(), 3);
     server.abort();
@@ -545,5 +568,90 @@ async fn inbox_waits_for_the_repository_worker_even_with_a_free_slot() {
         *events.lock().unwrap(),
         ["verify", "reply", "verify", "read"]
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn cancelled_connections_do_not_break_the_next_poll() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let github = client(&listener);
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve(listener, |_, _, _| ok("", "[]")));
+    for partial in ["", "GET /", "POST / HTTP/1.1\r\ncontent-length: 5\r\n\r\nx"] {
+        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        socket.write_all(partial.as_bytes()).await.unwrap();
+        socket.shutdown().await.unwrap();
+    }
+    assert!(github.notifications().await.unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_late_public_result_cannot_undo_a_repository_review() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let agent = FakeAgent::default();
+    let worker = Maid::new(
+        client(&listener),
+        idle_worktrees(),
+        AgentPanel::new(vec![Arc::new(agent.clone())]).unwrap(),
+        templates(),
+        "maid-bot",
+        ["dionysuzx"],
+    )
+    .with_auto_review_accounts(["dionysuzx"])
+    .with_public_auto_review_accounts(["dionysuzx"])
+    .with_review_cadence(ReviewCadence::EveryHead);
+    let old = pushed(&pr(), &"a".repeat(40));
+    let new = pushed(&pr(), "b");
+    let current = Arc::new(StdMutex::new(pull()));
+    let live = current.clone();
+    let server = tokio::spawn(serve(listener, move |path, _, _| match path {
+        "GET /repos/o/r/pulls/1" => ok("", live.lock().unwrap().clone()),
+        "POST /repos/o/r/issues/1/comments" | "POST /repos/o/r/issues/1/reactions" => ok("", "{}"),
+        _ if path.starts_with("GET /repos/o/r/git/commits/") => {
+            ok("", json!({"tree":{"sha":path.rsplit('/').next().unwrap()}}))
+        }
+        _ => panic!("unexpected request {path}"),
+    }));
+    let repository = |pr: &PullRequest| {
+        AutoReviewCandidate::listed(
+            OpenPullRequest {
+                pull_request: pr.clone(),
+                requested_reviewers: vec![],
+                created_at: None,
+                updated_at: None,
+            },
+            AutoReviewSource::Repository,
+        )
+    };
+    let mut report = PollReport::default();
+    worker.handle_pull(repository(&old), &mut report).await;
+    assert_eq!(report.responded, 1);
+    let delayed = AutoReviewCandidate::public_author(old.clone(), "dionysuzx");
+    current.lock().unwrap()["head"]["sha"] = json!(new.head.to_string());
+    worker.handle_pull(repository(&new), &mut report).await;
+    assert_eq!(report.responded, 2);
+    worker.handle_pull(delayed.clone(), &mut report).await;
+    assert_eq!(report.responded, 2);
+    assert_eq!(
+        worker
+            .reviewed_heads
+            .last_reviewed(&new)
+            .unwrap()
+            .unwrap()
+            .commit,
+        new.head
+    );
+
+    // A real force-push back to A is distinct from the stale search result.
+    *current.lock().unwrap() = pull();
+    current.lock().unwrap()["state"] = json!("closed");
+    worker.handle_pull(delayed.clone(), &mut report).await;
+    assert_eq!(report.responded, 2);
+    current.lock().unwrap()["state"] = json!("open");
+    worker.handle_pull(delayed, &mut report).await;
+    assert_eq!(report.responded, 3);
+    assert_eq!(report.failed, 0);
+    assert_eq!(agent.prompts().len(), 3);
     server.abort();
 }

@@ -45,8 +45,8 @@ pub trait GithubClient: Send + Sync {
         order: OpenPullRequestOrder,
     ) -> Result<Vec<OpenPullRequest>>;
     async fn open_public_pull_requests_by_author(&self, author: &str) -> Result<Vec<PullRequest>>;
-    /// The tree at the pull request's head commit.
-    async fn head_tree(&self, pr: &PullRequest) -> Result<TreeSha>;
+    /// Return the tree only if the PR is still open at the discovered head.
+    async fn current_head_tree(&self, pr: &PullRequest) -> Result<Option<TreeSha>>;
     async fn post_comment(&self, target: &WorkTarget, body: &str) -> Result<()>;
     async fn post_pr_comment(&self, pr: &PullRequest, body: &str) -> Result<()>;
     async fn mention_status(
@@ -484,7 +484,11 @@ where
             return Ok(None);
         }
 
-        let tree = self.github.head_tree(pr).await?;
+        // Listings and searches can arrive out of order. Verify under the
+        // PR claim before either path can advance the reviewed head.
+        let Some(tree) = self.github.current_head_tree(pr).await? else {
+            return Ok(None);
+        };
         if last_reviewed.is_some_and(|last| last.tree == tree) {
             self.reviewed_heads.record(pr, &tree)?;
             info!(
@@ -1083,15 +1087,16 @@ mod tests {
             Ok(self.public_pull_requests.lock().unwrap().clone())
         }
 
-        async fn head_tree(&self, pr: &PullRequest) -> Result<TreeSha> {
+        async fn current_head_tree(&self, pr: &PullRequest) -> Result<Option<TreeSha>> {
             // Each commit has its own code unless a test says otherwise.
-            Ok(self
-                .head_trees
-                .lock()
-                .unwrap()
-                .get(&pr.head)
-                .cloned()
-                .unwrap_or_else(|| TreeSha::parse(&pr.head.to_string()).unwrap()))
+            Ok(Some(
+                self.head_trees
+                    .lock()
+                    .unwrap()
+                    .get(&pr.head)
+                    .cloned()
+                    .unwrap_or_else(|| TreeSha::parse(&pr.head.to_string()).unwrap()),
+            ))
         }
 
         async fn post_comment(&self, _target: &WorkTarget, body: &str) -> Result<()> {

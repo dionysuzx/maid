@@ -458,13 +458,17 @@ impl GithubClient for GitHubRestClient {
         Ok(pull_requests)
     }
 
-    async fn head_tree(&self, pr: &PullRequest) -> Result<TreeSha> {
+    async fn current_head_tree(&self, pr: &PullRequest) -> Result<Option<TreeSha>> {
+        let current = self.get::<ApiPullHead>(&pr.api_url).await?;
+        if current.state != "open" || CommitSha::parse(&current.head.sha)? != pr.head {
+            return Ok(None);
+        }
         let url = format!(
             "https://api.github.com/repos/{}/{}/git/commits/{}",
             pr.owner, pr.repo, pr.head
         );
         let commit = self.get::<ApiGitCommit>(&url).await?;
-        TreeSha::parse(&commit.tree.sha)
+        TreeSha::parse(&commit.tree.sha).map(Some)
     }
 
     async fn post_comment(&self, target: &WorkTarget, body: &str) -> Result<()> {
@@ -1840,6 +1844,12 @@ struct ApiPullRequest {
     requested_teams: Option<Vec<ApiRequestedTeam>>,
     head: ApiCommitRef,
     base: ApiPullRequestBase,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiPullHead {
+    state: String,
+    head: ApiCommitRef,
 }
 
 #[derive(Debug, Deserialize)]
