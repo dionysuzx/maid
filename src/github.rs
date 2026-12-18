@@ -1690,7 +1690,12 @@ const COMMENT_QUERY: &str = r#"
 query($id: ID!) {
   viewer { login }
   node(id: $id) {
-    ... on Comment { author { login } body editor { login } lastEditedAt }
+    ... on Comment {
+      author { __typename login }
+      body
+      editor { __typename login }
+      lastEditedAt
+    }
     ... on Reactable { reactionGroups { content viewerHasReacted } }
   }
 }
@@ -1709,14 +1714,32 @@ struct CommentData {
     node: CommentRevision,
 }
 
+// REST identifies GitHub Apps as "name[bot]". GraphQL can return the
+// same login for a Bot and a User, so keep their identities distinct.
+#[derive(Deserialize)]
+#[serde(tag = "__typename")]
+enum CommentActor {
+    User { login: String },
+    Bot { login: String },
+}
+
+impl CommentActor {
+    fn rest_login(self) -> String {
+        match self {
+            Self::Bot { login } if !login.ends_with("[bot]") => format!("{login}[bot]"),
+            Self::User { login } | Self::Bot { login } => login,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CommentRevision {
-    author: ApiUser,
+    author: CommentActor,
     body: String,
     // Both fields must be explicitly null to identify an original comment.
     #[serde(deserialize_with = "Option::deserialize")]
-    editor: Option<ApiUser>,
+    editor: Option<CommentActor>,
     #[serde(deserialize_with = "Option::deserialize")]
     last_edited_at: Option<String>,
     reaction_groups: Vec<ReactionGroup>,
@@ -1735,7 +1758,8 @@ impl CommentResponse {
             bail!("GitHub could not verify the comment for the configured bot");
         }
         let node = self.data.node;
-        if !node.author.login.eq_ignore_ascii_case(&mention.author) || node.body != mention.body {
+        let author = node.author.rest_login();
+        if !author.eq_ignore_ascii_case(&mention.author) || node.body != mention.body {
             bail!("comment changed during verification");
         }
         let thumbs_up = node
@@ -1748,7 +1772,7 @@ impl CommentResponse {
         }
         Ok(match (node.last_edited_at, node.editor) {
             (None, None) => MentionStatus::Original,
-            (Some(_), Some(editor)) => MentionStatus::EditedBy(editor.login),
+            (Some(_), Some(editor)) => MentionStatus::EditedBy(editor.rest_login()),
             _ => MentionStatus::UnknownEditor,
         })
     }

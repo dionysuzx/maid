@@ -1,6 +1,7 @@
 # Required.
 bot_login = "maid-bot"
 # Trust the author and, for edited mentions, the most recent editor.
+# Use the full login for GitHub Apps, e.g. "helper[bot]".
 master_accounts = ["your-name"]
 
 # Optional. Defaults to master_accounts when omitted.

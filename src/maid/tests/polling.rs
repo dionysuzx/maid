@@ -118,7 +118,7 @@ fn revision(comment: &serde_json::Value, reacted: bool) -> serde_json::Value {
     json!({"data":{
         "viewer":{"login":"maid-bot"},
         "node":{
-            "author": comment["user"], "body": comment["body"],
+            "author":{"__typename":"User","login":comment["user"]["login"]}, "body": comment["body"],
             "editor":null, "lastEditedAt":null,
             "reactionGroups":[{"content":"THUMBS_UP","viewerHasReacted":reacted}]
         }
@@ -270,7 +270,7 @@ async fn direct_and_inbox_mentions_require_a_trusted_editor_even_with_identical_
     .with_auto_review_repos([RepoSlug::parse("o/r").unwrap()])
     .into_concurrent(2);
 
-    let editor = Arc::new(StdMutex::new(Some("outsider")));
+    let editor = Arc::new(StdMutex::new(Some(("Bot", "trusted-editor"))));
     let current_editor = editor.clone();
     let checked = Arc::new(Notify::new());
     let verified = checked.clone();
@@ -297,7 +297,7 @@ async fn direct_and_inbox_mentions_require_a_trusted_editor_even_with_identical_
                     current_editor
                         .lock()
                         .unwrap()
-                        .map(|login| json!({"login":login}))
+                        .map(|(kind, login)| json!({"__typename":kind,"login":login}))
                 );
                 verified.notify_one();
                 ok("", response)
@@ -323,8 +323,13 @@ async fn direct_and_inbox_mentions_require_a_trusted_editor_even_with_identical_
 
     let mut inbox = notification("n1");
     inbox.latest_comment_url = Some(comment(true)["url"].as_str().unwrap().to_owned());
-    for login in [Some("outsider"), None, Some("MAID-BOT")] {
-        *editor.lock().unwrap() = login;
+    for actor in [
+        Some(("Bot", "trusted-editor")),
+        Some(("User", "outsider")),
+        None,
+        Some(("User", "MAID-BOT")),
+    ] {
+        *editor.lock().unwrap() = actor;
         let report = worker
             .handle_notifications(vec![inbox.clone()])
             .await
@@ -334,7 +339,7 @@ async fn direct_and_inbox_mentions_require_a_trusted_editor_even_with_identical_
     assert!(agent.prompts().is_empty());
     assert!(reactions.lock().unwrap().is_empty());
 
-    *editor.lock().unwrap() = Some("Trusted-Editor");
+    *editor.lock().unwrap() = Some(("User", "Trusted-Editor"));
     let report = worker.handle_notifications(vec![inbox]).await.unwrap();
     worker.drain().await;
     assert_eq!((report.started, report.failed), (1, 0));
@@ -353,6 +358,9 @@ async fn verification_fails_closed_on_partial_results_and_changed_comment_text_o
     for (pointer, value) in [
         ("/data/node/body", json!("@maid-bot different")),
         ("/data/node/author/login", json!("outsider")),
+        ("/data/node/author/__typename", json!("Bot")),
+        ("/data/node/author/__typename", json!("Unknown")),
+        ("/data/node/editor", json!({"login":"dionysuzx"})),
         ("/data/viewer/login", json!("wrong-bot")),
         ("/data/node/reactionGroups", json!([])),
         ("/data/node", json!(null)),
@@ -386,5 +394,45 @@ async fn verification_fails_closed_on_partial_results_and_changed_comment_text_o
         github.mention_status(&mention, "maid-bot").await.unwrap(),
         MentionStatus::Original
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn app_authors_and_editors_require_the_explicit_rest_bot_login() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let github = client(&listener);
+    let mut logins = ["helper", "helper[bot]"].into_iter();
+    let server = tokio::spawn(serve(listener, move |_, _, _| {
+        let mut response = revision(&comment(false), false);
+        let node = &mut response["data"]["node"];
+        let actor = json!({"__typename":"Bot","login":logins.next().unwrap()});
+        node["author"] = actor.clone();
+        node["editor"] = actor;
+        node["lastEditedAt"] = json!("2026-12-01T00:00:00Z");
+        ok("", response)
+    }));
+    for (account, expected) in [
+        ("helper[bot]", true),
+        ("HELPER[bot]", true),
+        ("helper", false),
+    ] {
+        let maid = Maid::new(
+            github.clone(),
+            idle_worktrees(),
+            AgentPanel::new(vec![Arc::new(FakeAgent::default())]).unwrap(),
+            templates(),
+            "maid-bot",
+            [account],
+        );
+        let mention = mention("Helper[bot]", "@maid-bot issues");
+        let observation = match maid
+            .mention_request(&mention.author, &mention.body)
+            .unwrap()
+        {
+            Some(request) => maid.observe_mention(mention, request).await.unwrap(),
+            None => None,
+        };
+        assert_eq!(observation.is_some(), expected);
+    }
     server.abort();
 }
