@@ -1,3 +1,5 @@
+mod claims;
+mod polling;
 use crate::agent::{Agent, AgentPanel, AgentRun};
 use crate::agent_comment::{AgentReply, agent_comment};
 use crate::auto_review::{
@@ -5,16 +7,14 @@ use crate::auto_review::{
     classify_auto_review_author,
 };
 use crate::domain::{
-    AgentTask, CommentMention, MentionRequest, Notification, OpenPullRequest, OpenPullRequestOrder,
-    PromptTemplates, PullRequest, RepoSlug, RequestedReviewer, ReviewState, TreeSha, WorkTarget,
+    AgentTask, CommentMention, MentionRequest, MentionStatus, Notification, OpenPullRequest,
+    OpenPullRequestOrder, PromptTemplates, PullRequest, RepoSlug, RequestedReviewer, TreeSha,
+    WorkTarget,
 };
 use crate::handled_marker::{
     MemoryPendingHandledMarkerStore, PendingHandledMarker, PendingHandledMarkerStore,
 };
-use crate::mention_thread::{
-    MentionNotificationPlan, MentionObservation, MentionThread, MentionThreadAction,
-    MentionThreadPlan, MentionThreadRead, choose_mention_thread_read, plan_mention_thread,
-};
+use crate::mention_thread::{self, MentionAction};
 use crate::observed_notification::{MemoryObservedNotificationStore, ObservedNotificationStore};
 use crate::polling_metrics::{PollingMetrics, ReviewKind};
 use crate::reviewed_head::{MemoryReviewedHeadStore, ReviewedHeadStore};
@@ -23,12 +23,13 @@ use crate::workspace::Workspace;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use claims::{Claim, Claims, WorkKey};
 use futures_util::future::join_all;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Semaphore;
 use tracing::{error, info, warn};
 
 #[async_trait]
@@ -48,8 +49,11 @@ pub trait GithubClient: Send + Sync {
     async fn head_tree(&self, pr: &PullRequest) -> Result<TreeSha>;
     async fn post_comment(&self, target: &WorkTarget, body: &str) -> Result<()>;
     async fn post_pr_comment(&self, pr: &PullRequest, body: &str) -> Result<()>;
-    async fn mention_state(&self, mention: &CommentMention, bot_login: &str)
-    -> Result<ReviewState>;
+    async fn mention_status(
+        &self,
+        mention: &CommentMention,
+        bot_login: &str,
+    ) -> Result<MentionStatus>;
     async fn mark_mention_started(&self, mention: &CommentMention) -> Result<()>;
     async fn mark_mention_handled(&self, mention: &CommentMention) -> Result<()>;
     /// Tells the author Maid is reviewing. Best effort; reviewed-heads.json is the record.
@@ -66,6 +70,8 @@ pub trait Worktrees: Send + Sync {
 
 #[derive(Clone)]
 pub struct Maid<G, R> {
+    claims: Claims,
+    workers: Option<Workers>,
     github: G,
     worktrees: R,
     agents: AgentPanel,
@@ -162,6 +168,8 @@ where
         master_accounts: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self {
         Self {
+            claims: Claims::default(),
+            workers: None,
             github,
             worktrees,
             agents,
@@ -258,99 +266,49 @@ where
         self
     }
 
-    pub fn into_concurrent(self, max_concurrent_requests: usize) -> ConcurrentMaid<G, R> {
-        ConcurrentMaid {
-            maid: self,
-            work: WorkQueue::new(max_concurrent_requests),
+    pub fn into_concurrent(mut self, max_concurrent_requests: usize) -> Self {
+        let limit = max_concurrent_requests.max(1);
+        self.workers = Some(Workers {
+            limit,
+            slots: Arc::new(Semaphore::new(limit)),
+        });
+        self
+    }
+
+    fn in_flight(&self) -> usize {
+        self.workers
+            .as_ref()
+            .map_or(0, |pool| pool.limit - pool.slots.available_permits())
+    }
+
+    fn at_capacity(&self) -> bool {
+        self.workers
+            .as_ref()
+            .is_some_and(|pool| pool.slots.available_permits() == 0)
+    }
+
+    pub async fn drain(&mut self) {
+        if let Some(pool) = &self.workers {
+            let _all = pool
+                .slots
+                .acquire_many(pool.limit as u32)
+                .await
+                .expect("worker pool stays open");
         }
     }
 
-    pub async fn run_once(&self) -> Result<PollReport> {
-        let pending_markers = self.pending_handled_markers.pending()?;
-
-        let notifications = self.github.notifications().await?;
-        let mut report = PollReport {
-            seen: notifications.len(),
-            ..PollReport::default()
-        };
-        let mut seen_this_poll = HashSet::new();
-        let mut observed_pending_markers = HashSet::new();
-
-        for notification in notifications {
-            let work_key = work_key(&notification);
-            if !seen_this_poll.insert(work_key) {
-                report.skipped += 1;
-                continue;
-            }
-            if self.should_skip_observed_notification(&notification)? {
-                report.skipped += 1;
-                continue;
-            }
-
-            match self
-                .task_for_notification(&notification, &mut observed_pending_markers)
-                .await
-            {
-                Ok(assessments) => {
-                    let has_work = assessments.iter().any(TaskAssessment::is_ready);
-                    self.handle_assessments(&notification, assessments, &mut report)
-                        .await;
-                    if !has_work {
-                        self.record_observed_notification(&notification)?;
-                    }
-                }
-                Err(err) => {
-                    report.failed += 1;
-                    error!(
-                        notification_id = notification.id,
-                        error = ?err,
-                        "failed to handle notification"
-                    );
-                }
-            }
-        }
-
-        for candidate in self.auto_review_candidates().await? {
-            let pr = &candidate.pr;
-            report.seen += 1;
-            match self.task_for_auto_review_candidate(&candidate).await {
-                Ok(TaskAssessment::Ready(intent)) => match self.start_task(intent).await {
-                    Ok(TaskStartOutcome::Started(task)) => match self.finish_task(task).await {
-                        Ok(()) => report.responded += 1,
-                        Err(err) => {
-                            report.failed += 1;
-                            error!(
-                                pr = %pr.html_url,
-                                error = ?err,
-                                "failed to handle auto-review pull request"
-                            );
-                        }
-                    },
-                    Ok(TaskStartOutcome::Skipped) => report.skipped += 1,
-                    Err(err) => {
-                        report.failed += 1;
-                        error!(
-                            pr = %pr.html_url,
-                            error = ?err,
-                            "failed to start auto-review pull request task"
-                        );
-                    }
-                },
-                Ok(TaskAssessment::Skipped) => report.skipped += 1,
-                Err(err) => {
-                    report.failed += 1;
-                    error!(
-                        pr = %pr.html_url,
-                        error = ?err,
-                        "failed to handle auto-review pull request"
-                    );
-                }
-            }
-        }
-
-        report.failed += self
-            .retry_pending_handled_markers(pending_markers, &observed_pending_markers)
+    pub async fn run_once(&self) -> Result<PollReport>
+    where
+        G: Clone + 'static,
+        R: Clone + 'static,
+    {
+        let mut report = self
+            .handle_notifications(self.github.notifications().await?)
             .await?;
+        for candidate in self.auto_review_candidates().await? {
+            self.handle_pull(candidate, &mut report).await;
+        }
+        report.in_flight = self.in_flight();
         Ok(report)
     }
 
@@ -410,256 +368,111 @@ where
         Ok(())
     }
 
-    async fn handle_assessments(
-        &self,
-        notification: &Notification,
-        assessments: Vec<TaskAssessment>,
-        report: &mut PollReport,
-    ) {
-        for assessment in assessments {
-            match assessment {
-                TaskAssessment::Ready(intent) => match self.start_task(intent).await {
-                    Ok(TaskStartOutcome::Started(task)) => match self.finish_task(task).await {
-                        Ok(()) => report.responded += 1,
-                        Err(err) => {
-                            report.failed += 1;
-                            error!(
-                                notification_id = notification.id,
-                                error = ?err,
-                                "failed to handle notification"
-                            );
-                        }
-                    },
-                    Ok(TaskStartOutcome::Skipped) => report.skipped += 1,
-                    Err(err) => {
-                        report.failed += 1;
-                        error!(
-                            notification_id = notification.id,
-                            error = ?err,
-                            "failed to start notification task"
-                        );
-                    }
-                },
-                TaskAssessment::Skipped => report.skipped += 1,
-            }
-        }
-    }
-
-    async fn task_for_notification(
-        &self,
-        notification: &Notification,
-        observed_pending_markers: &mut HashSet<PendingHandledMarker>,
-    ) -> Result<Vec<TaskAssessment>> {
-        if notification.is_mention_candidate() {
-            return self
-                .tasks_for_mentions(notification, observed_pending_markers)
-                .await;
-        }
-
-        self.github.mark_notification_handled(notification).await?;
-        Ok(vec![TaskAssessment::Skipped])
-    }
-
-    fn should_skip_observed_notification(&self, notification: &Notification) -> Result<bool> {
-        Ok(notification.is_read() && self.observed_notifications.contains_current(notification)?)
-    }
-
-    fn record_observed_notification(&self, notification: &Notification) -> Result<()> {
-        self.observed_notifications.record_current(notification)
-    }
-
-    async fn tasks_for_mentions(
-        &self,
-        notification: &Notification,
-        observed_pending_markers: &mut HashSet<PendingHandledMarker>,
-    ) -> Result<Vec<TaskAssessment>> {
-        let thread = self.load_mention_thread(notification).await?;
-        let plan = plan_mention_thread(thread);
-        self.apply_mention_thread_plan(notification, plan, observed_pending_markers)
-            .await
-    }
-
-    async fn load_mention_thread(&self, notification: &Notification) -> Result<MentionThread> {
-        let mentions = self.mentions_for_notification(notification).await?;
-        let mut observations = Vec::new();
-
-        for mention in mentions {
-            if let Some(observation) = self.observe_mention(notification, mention).await? {
-                observations.push(observation);
-            }
-        }
-
-        Ok(MentionThread::from_observations(observations))
-    }
-
-    async fn observe_mention(
-        &self,
-        notification: &Notification,
-        mention: CommentMention,
-    ) -> Result<Option<MentionObservation>> {
-        if mention.author.eq_ignore_ascii_case(&self.bot_login) {
-            return Ok(None);
-        }
-
-        if !self
-            .master_accounts
-            .contains(&mention.author.to_ascii_lowercase())
-        {
-            info!(
-                notification_id = notification.id,
-                mention = %mention.html_url,
-                author = %mention.author,
-                "skipping mention from non-master account"
-            );
-            return Ok(None);
-        }
-
-        let Some(request) = MentionRequest::parse(&mention.body, &self.bot_login)? else {
-            return Ok(None);
+    async fn admit_mention(&self, mention: CommentMention) -> Result<Admission> {
+        let Some(request) = self.mention_request(&mention.author, &mention.body)? else {
+            return Ok(Admission::Ignored);
         };
-
-        let state = self.github.mention_state(&mention, &self.bot_login).await?;
-        let marker = PendingHandledMarker::for_mention(&mention);
-        let has_pending_marker = self.pending_handled_markers.contains(&marker)?;
-
-        Ok(Some(MentionObservation::new(
-            mention,
+        self.admit_request(
+            mention.node_id.clone(),
             request,
-            state,
-            has_pending_marker,
-        )))
+            std::future::ready(Ok(mention)),
+        )
+        .await
     }
 
-    async fn apply_mention_thread_plan(
+    /// Take ownership before the first lookup. A duplicate listing can skip
+    /// fetching the parent altogether while a worker owns the comment.
+    async fn admit_request(
         &self,
-        notification: &Notification,
-        plan: MentionThreadPlan,
-        observed_pending_markers: &mut HashSet<PendingHandledMarker>,
-    ) -> Result<Vec<TaskAssessment>> {
-        let mut assessments = Vec::new();
-
-        for action in plan.actions {
-            match action {
-                MentionThreadAction::StartTask { mention, task } => {
-                    assessments.push(TaskAssessment::Ready(Box::new(TaskIntent::Mention {
-                        notification: notification.clone(),
-                        mention: Box::new(mention),
-                        task,
-                    })));
-                }
-                MentionThreadAction::MarkHandled { mention, marker } => {
-                    observed_pending_markers.insert(marker);
-                    self.github.mark_mention_handled(&mention).await?;
-                    info!(
-                        notification_id = notification.id,
-                        mention = %mention.html_url,
-                        "refreshed pending completed mention handled marker"
-                    );
-                    assessments.push(TaskAssessment::Skipped);
-                }
-                MentionThreadAction::ForgetHandledMarker { mention, marker } => {
+        node_id: String,
+        request: MentionRequest,
+        resolve: impl std::future::Future<Output = Result<CommentMention>>,
+    ) -> Result<Admission> {
+        let Some(claim) = self.claims.acquire(WorkKey::Comment(node_id)) else {
+            return Ok(Admission::Busy);
+        };
+        let mention = resolve.await?;
+        let status = self
+            .github
+            .mention_status(&mention, &self.bot_login)
+            .await?;
+        let marker = PendingHandledMarker::for_mention(&mention);
+        let posted = self.pending_handled_markers.contains(&marker)?;
+        match mention_thread::decide(status, posted, &self.bot_login, &self.master_accounts) {
+            MentionAction::Ignore => Ok(Admission::Ignored),
+            MentionAction::ConfirmHandled => {
+                if posted {
                     self.pending_handled_markers.remove(&marker)?;
-                    info!(
-                        notification_id = notification.id,
-                        mention = %mention.html_url,
-                        "skipping already handled mention"
-                    );
-                    assessments.push(TaskAssessment::Skipped);
+                }
+                Ok(Admission::Handled)
+            }
+            MentionAction::RestoreReaction => {
+                self.github.mark_mention_handled(&mention).await?;
+                Ok(Admission::Restored(marker))
+            }
+            MentionAction::Respond => Ok(Admission::Ready(Box::new(ClaimedTask {
+                claim,
+                intent: TaskIntent::Mention {
+                    task: mention_thread::mention_task(&mention, request),
+                    mention: Box::new(mention),
+                },
+            }))),
+        }
+    }
+
+    fn mention_request(&self, author: &str, body: &str) -> Result<Option<MentionRequest>> {
+        if !mention_thread::trusted(author, &self.bot_login, &self.master_accounts) {
+            return Ok(None);
+        }
+        MentionRequest::parse(body, &self.bot_login)
+    }
+
+    /// Inspect the latest comment once. A confirmed reply ends the scan.
+    /// Otherwise retain its claim and deliver older requests first.
+    async fn inbox_mentions(&self, notification: &Notification) -> Result<Vec<Admission>> {
+        let mut seen = HashSet::new();
+        let latest = match self.github.mention_for(notification).await? {
+            Some(comment) => {
+                let id = comment.node_id.clone();
+                match self.admit_mention(comment).await? {
+                    Admission::Handled => return Ok(vec![Admission::Handled]),
+                    Admission::Ignored => None,
+                    other => {
+                        seen.insert(id);
+                        Some(other)
+                    }
+                }
+            }
+            None => None,
+        };
+        let mut admissions = Vec::new();
+        for comment in self.github.mentions_for(notification).await? {
+            if seen.insert(comment.node_id.clone()) {
+                let outcome = self.admit_mention(comment).await?;
+                if !matches!(outcome, Admission::Ignored) {
+                    admissions.push(outcome);
                 }
             }
         }
-
-        if plan.notification == MentionNotificationPlan::MarkRead {
-            self.github.mark_notification_handled(notification).await?;
-        }
-
-        if assessments.is_empty() {
-            return Ok(vec![TaskAssessment::Skipped]);
-        }
-        Ok(assessments)
-    }
-
-    async fn mentions_for_notification(
-        &self,
-        notification: &Notification,
-    ) -> Result<Vec<CommentMention>> {
-        let Some(latest) = self.github.mention_for(notification).await? else {
-            return self.github.mentions_for(notification).await;
-        };
-
-        match self.choose_mention_thread_read(&latest).await? {
-            MentionThreadRead::LatestOnly => Ok(vec![latest]),
-            MentionThreadRead::RecentComments => {
-                self.scanned_mentions_or_latest(notification, latest).await
-            }
-        }
-    }
-
-    async fn scanned_mentions_or_latest(
-        &self,
-        notification: &Notification,
-        latest: CommentMention,
-    ) -> Result<Vec<CommentMention>> {
-        let mut mentions = self.github.mentions_for(notification).await?;
-        if !mentions
-            .iter()
-            .any(|mention| mention.api_url == latest.api_url)
-        {
-            mentions.push(latest);
-        }
-
-        Ok(mentions)
-    }
-
-    async fn choose_mention_thread_read(
-        &self,
-        latest: &CommentMention,
-    ) -> Result<MentionThreadRead> {
-        if !self
-            .master_accounts
-            .contains(&latest.author.to_ascii_lowercase())
-        {
-            return Ok(choose_mention_thread_read(
-                latest,
-                None,
-                None,
-                &self.bot_login,
-            ));
-        }
-
-        let Some(request) = MentionRequest::parse(&latest.body, &self.bot_login)? else {
-            return Ok(choose_mention_thread_read(
-                latest,
-                None,
-                None,
-                &self.bot_login,
-            ));
-        };
-        let state = self.github.mention_state(latest, &self.bot_login).await?;
-
-        Ok(choose_mention_thread_read(
-            latest,
-            Some(&request),
-            Some(state),
-            &self.bot_login,
-        ))
+        admissions.extend(latest);
+        Ok(admissions)
     }
 
     async fn task_for_auto_review_candidate(
         &self,
         candidate: &AutoReviewCandidate,
-    ) -> Result<TaskAssessment> {
+    ) -> Result<Option<TaskIntent>> {
         let pr = &candidate.pr;
         let last_reviewed = self.reviewed_heads.last_reviewed(pr)?;
         match self.auto_review_author(candidate, last_reviewed.is_some()) {
-            AutoReviewAuthor::Bot => return Ok(TaskAssessment::Skipped),
+            AutoReviewAuthor::Bot => return Ok(None),
             AutoReviewAuthor::NotAllowed => {
                 info!(
                     pr = %pr.html_url,
                     author = %pr.author,
                     "skipping pull request from account without auto review"
                 );
-                return Ok(TaskAssessment::Skipped);
+                return Ok(None);
             }
             AutoReviewAuthor::Allowed => {}
         }
@@ -668,7 +481,7 @@ where
             .review_cadence
             .needs_review(&pr.head, last_reviewed.as_ref().map(|last| &last.commit))
         {
-            return Ok(TaskAssessment::Skipped);
+            return Ok(None);
         }
 
         let tree = self.github.head_tree(pr).await?;
@@ -679,16 +492,14 @@ where
                 head = %pr.head,
                 "skipping new head whose code was already reviewed"
             );
-            return Ok(TaskAssessment::Skipped);
+            return Ok(None);
         }
 
-        Ok(TaskAssessment::Ready(Box::new(
-            TaskIntent::AutoReviewPullRequest {
-                task: auto_review_task(pr),
-                pr: pr.clone(),
-                tree,
-            },
-        )))
+        Ok(Some(TaskIntent::AutoReviewPullRequest {
+            task: auto_review_task(pr),
+            pr: pr.clone(),
+            tree,
+        }))
     }
 
     fn auto_review_author(
@@ -728,6 +539,16 @@ where
             }
         }
 
+        candidates.extend(self.public_candidates().await?);
+        Ok(deduplicate_auto_review_candidates(
+            candidates,
+            &self.auto_review_accounts,
+            &self.auto_review_public_accounts,
+        ))
+    }
+
+    async fn public_candidates(&self) -> Result<Vec<AutoReviewCandidate>> {
+        let mut candidates = Vec::new();
         let mut authors = self.auto_review_public_accounts.iter().collect::<Vec<_>>();
         authors.sort_unstable();
         for author in authors {
@@ -740,11 +561,7 @@ where
             }
         }
 
-        Ok(deduplicate_auto_review_candidates(
-            candidates,
-            &self.auto_review_accounts,
-            &self.auto_review_public_accounts,
-        ))
+        Ok(candidates)
     }
 
     fn repository_listings(&self) -> Vec<(OpenPullRequestOrder, AutoReviewSource)> {
@@ -771,65 +588,23 @@ where
         }
     }
 
-    async fn start_task(&self, intent: Box<TaskIntent>) -> Result<TaskStartOutcome> {
-        if !self.can_start_task()? {
-            intent.log_task_limit_reached();
-            return Ok(TaskStartOutcome::Skipped);
-        }
-
-        match *intent {
-            TaskIntent::Mention {
-                notification,
-                mention,
-                task,
-            } => self.start_mention_task(notification, mention, task).await,
-            TaskIntent::AutoReviewPullRequest { pr, task, tree } => {
-                self.start_auto_review_task(pr, task, tree).await
-            }
-        }
-    }
-
-    async fn start_mention_task(
-        &self,
-        notification: Notification,
-        mention: Box<CommentMention>,
-        task: AgentTask,
-    ) -> Result<TaskStartOutcome> {
-        self.github.mark_mention_started(&mention).await?;
-        info!(
-            notification_id = notification.id,
-            target = %mention.target.html_url(),
-            mention = %mention.html_url,
-            task_kind = task.task_kind(),
-            "started handling mention"
-        );
-
-        Ok(TaskStartOutcome::Started(Box::new(StartedTask::Mention {
-            notification,
-            mention,
-            task,
-        })))
-    }
-
-    async fn finish_task(&self, task: Box<StartedTask>) -> Result<()> {
-        let kind = task.review_kind();
-        let result = match *task {
-            StartedTask::Mention {
-                notification,
-                mention,
-                task,
-            } => self.finish_mention_task(notification, mention, task).await,
-            StartedTask::AutoReviewPullRequest { pr, task, tree } => {
-                self.finish_auto_review_task(pr, task, tree).await
-            }
+    async fn finish_task(&self, task: ClaimedTask) -> Result<()> {
+        let _claim = task.claim;
+        let (kind, result) = match task.intent {
+            TaskIntent::Mention { mention, task } => (
+                ReviewKind::Mention,
+                self.finish_mention_task(mention, task).await,
+            ),
+            TaskIntent::AutoReviewPullRequest { pr, task, tree } => (
+                ReviewKind::PullRequestOpened,
+                self.finish_auto_review_task(pr, task, tree).await,
+            ),
         };
         self.metrics.record_review(kind, result.is_ok());
         result
     }
-
     async fn finish_mention_task(
         &self,
-        notification: Notification,
         mention: Box<CommentMention>,
         task: AgentTask,
     ) -> Result<()> {
@@ -840,7 +615,6 @@ where
         self.pending_handled_markers.record(&marker)?;
         if let Err(err) = self.github.mark_mention_handled(&mention).await {
             error!(
-                notification_id = notification.id,
                 target = %mention.target.html_url(),
                 mention = %mention.html_url,
                 error = ?err,
@@ -848,38 +622,11 @@ where
             );
         }
         info!(
-            notification_id = notification.id,
             target = %mention.target.html_url(),
             mention = %mention.html_url,
             "responded to mention"
         );
         Ok(())
-    }
-
-    async fn start_auto_review_task(
-        &self,
-        pr: PullRequest,
-        task: AgentTask,
-        tree: TreeSha,
-    ) -> Result<TaskStartOutcome> {
-        if let Err(err) = self.github.mark_pr_started(&pr).await {
-            warn!(
-                pr = %pr.html_url,
-                error = ?err,
-                "failed to mark auto-review pull request started"
-            );
-        }
-        info!(
-            pr = %pr.html_url,
-            head = %pr.head,
-            author = %pr.author,
-            task_kind = task.task_kind(),
-            "started handling auto-review pull request"
-        );
-
-        Ok(TaskStartOutcome::Started(Box::new(
-            StartedTask::AutoReviewPullRequest { pr, task, tree },
-        )))
     }
 
     async fn finish_auto_review_task(
@@ -985,366 +732,203 @@ where
 }
 
 #[derive(Clone)]
-pub struct ConcurrentMaid<G, R> {
-    maid: Maid<G, R>,
-    work: WorkQueue,
+struct Workers {
+    limit: usize,
+    slots: Arc<Semaphore>,
 }
 
-impl<G, R> ConcurrentMaid<G, R>
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Disposition {
+    Settled,
+    Retry,
+}
+
+enum Admission {
+    Ignored,
+    Handled,
+    Restored(PendingHandledMarker),
+    Busy,
+    Ready(Box<ClaimedTask>),
+}
+
+/// The only value accepted by the dispatcher. Moving it to the worker
+/// keeps ownership alive until the response and completion marker are saved.
+struct ClaimedTask {
+    claim: Claim,
+    intent: TaskIntent,
+}
+
+enum TaskIntent {
+    Mention {
+        mention: Box<CommentMention>,
+        task: AgentTask,
+    },
+    AutoReviewPullRequest {
+        pr: PullRequest,
+        task: AgentTask,
+        tree: TreeSha,
+    },
+}
+
+impl<G, R> Maid<G, R>
 where
     G: GithubClient + Clone + 'static,
     R: Worktrees + Clone + 'static,
 {
-    /// Wait for every reservation to be released between polls.
-    pub async fn drain(&mut self) {
-        let _all_slots = self
-            .work
-            .slots
-            .acquire_many(self.work.max_concurrent_requests as u32)
-            .await
-            .expect("work queue stays open");
-    }
-
-    pub async fn run_once(&self) -> Result<PollReport> {
-        let pending_markers = self.maid.pending_handled_markers.pending()?;
-
-        let notifications = self.maid.github.notifications().await?;
+    async fn handle_notifications(&self, notifications: Vec<Notification>) -> Result<PollReport> {
+        let pending = self.pending_handled_markers.pending()?;
         let mut report = PollReport {
             seen: notifications.len(),
-            ..PollReport::default()
+            ..Default::default()
         };
-        let mut seen_this_poll = HashSet::new();
-        let mut observed_pending_markers = HashSet::new();
-
+        let mut seen = HashSet::new();
+        let mut observed = HashSet::new();
         for notification in notifications {
-            let work_key = work_key(&notification);
-            if !seen_this_poll.insert(work_key.clone()) {
+            if !seen.insert(notification.id.clone())
+                || (notification.is_read()
+                    && self
+                        .observed_notifications
+                        .contains_current(&notification)?)
+                || (notification.is_mention_candidate() && self.at_capacity())
+            {
                 report.skipped += 1;
                 continue;
             }
-            if self.maid.should_skip_observed_notification(&notification)? {
-                report.skipped += 1;
-                continue;
-            }
-
-            let reservation = if notification.is_mention_candidate() {
-                let Some(reservation) = self.work.try_reserve(notification_key(&work_key)) else {
-                    report.skipped += 1;
-                    continue;
-                };
-                Some(reservation)
-            } else {
-                None
-            };
-
-            match self
-                .maid
-                .task_for_notification(&notification, &mut observed_pending_markers)
+            if let Err(err) = self
+                .handle_notification(&notification, &mut observed, &mut report)
                 .await
             {
-                Ok(assessments) => {
-                    let has_work = assessments.iter().any(TaskAssessment::is_ready);
-                    self.handle_assessments(assessments, reservation, &mut report)
-                        .await;
-                    if !has_work {
-                        self.maid.record_observed_notification(&notification)?;
-                    }
-                }
-                Err(err) => {
-                    report.failed += 1;
-                    error!(
-                        notification_id = notification.id,
-                        error = ?err,
-                        "failed to handle notification"
-                    );
-                }
+                report.failed += 1;
+                error!(notification_id = notification.id, error = ?err, "failed to handle notification");
             }
         }
-
-        for candidate in self.maid.auto_review_candidates().await? {
-            let pr = &candidate.pr;
-            report.seen += 1;
-            let Some(reservation) = self.work.try_reserve(task_key_for_trigger(&pr.html_url))
-            else {
-                report.skipped += 1;
-                continue;
-            };
-
-            match self.maid.task_for_auto_review_candidate(&candidate).await {
-                Ok(TaskAssessment::Ready(intent)) => {
-                    self.start_reserved(intent, reservation, &mut report).await;
-                }
-                Ok(TaskAssessment::Skipped) => report.skipped += 1,
-                Err(err) => {
-                    report.failed += 1;
-                    error!(
-                        pr = %pr.html_url,
-                        error = ?err,
-                        "failed to handle auto-review pull request"
-                    );
-                }
-            }
-        }
-
         report.failed += self
-            .maid
-            .retry_pending_handled_markers(pending_markers, &observed_pending_markers)
+            .retry_pending_handled_markers(pending, &observed)
             .await?;
-        report.in_flight = self.work.in_flight();
+        report.in_flight = self.in_flight();
         Ok(report)
     }
 
-    async fn handle_assessments(
+    async fn handle_notification(
         &self,
-        assessments: Vec<TaskAssessment>,
-        mut reservation: Option<WorkReservation>,
+        notification: &Notification,
+        observed: &mut HashSet<PendingHandledMarker>,
         report: &mut PollReport,
-    ) {
-        for assessment in assessments {
-            match assessment {
-                TaskAssessment::Ready(intent) => {
-                    if let Some(reservation) = reservation.take() {
-                        self.start_reserved(intent, reservation, report).await;
-                    } else {
-                        self.start_or_defer(intent, report).await;
-                    }
-                }
-                TaskAssessment::Skipped => report.skipped += 1,
-            }
-        }
-    }
-
-    async fn start_or_defer(&self, intent: Box<TaskIntent>, report: &mut PollReport) {
-        let task_key = intent.task_key();
-        let Some(reservation) = self.work.try_reserve(task_key) else {
-            report.skipped += 1;
-            return;
+    ) -> Result<()> {
+        let admissions = if notification.is_mention_candidate() {
+            self.inbox_mentions(notification).await?
+        } else {
+            Vec::new()
         };
-
-        self.start_reserved(intent, reservation, report).await;
-    }
-
-    async fn start_reserved(
-        &self,
-        intent: Box<TaskIntent>,
-        mut reservation: WorkReservation,
-        report: &mut PollReport,
-    ) {
-        if !reservation.add_key(intent.task_key()) {
+        if admissions.is_empty() {
             report.skipped += 1;
-            return;
         }
-
-        match self.maid.start_task(intent).await {
-            Ok(TaskStartOutcome::Started(task)) => {
-                report.started += 1;
-                let maid = self.maid.clone();
-                tokio::spawn(async move {
-                    let _reservation = reservation;
-                    if let Err(err) = maid.finish_task(task.clone()).await {
-                        task.log_failure(&err);
-                    }
-                });
+        let mut pending = false;
+        for admission in admissions {
+            if let Admission::Restored(marker) = &admission {
+                observed.insert(marker.clone());
             }
-            Ok(TaskStartOutcome::Skipped) => report.skipped += 1,
-            Err(err) => {
-                report.failed += 1;
-                error!(error = ?err, "failed to start task");
-            }
+            pending |= self.dispatch(admission, report).await? == Disposition::Retry;
         }
-    }
-}
-
-#[derive(Clone)]
-struct WorkQueue {
-    slots: Arc<Semaphore>,
-    running: Arc<std::sync::Mutex<HashSet<String>>>,
-    max_concurrent_requests: usize,
-}
-
-impl WorkQueue {
-    fn new(max_concurrent_requests: usize) -> Self {
-        let max_concurrent_requests = max_concurrent_requests.max(1);
-        Self {
-            slots: Arc::new(Semaphore::new(max_concurrent_requests)),
-            running: Arc::new(std::sync::Mutex::new(HashSet::new())),
-            max_concurrent_requests,
+        if !pending {
+            self.github.mark_notification_handled(notification).await?;
+            self.observed_notifications.record_current(notification)?;
         }
+        Ok(())
     }
 
-    fn try_reserve(&self, key: String) -> Option<WorkReservation> {
-        let mut running = self.running.lock().expect("work queue lock is poisoned");
-        if running.contains(&key) {
-            return None;
+    async fn handle_pull(
+        &self,
+        candidate: AutoReviewCandidate,
+        report: &mut PollReport,
+    ) -> Disposition {
+        report.seen += 1;
+        if self.at_capacity() {
+            report.skipped += 1;
+            return Disposition::Retry;
         }
-
-        let permit = self.slots.clone().try_acquire_owned().ok()?;
-        if !running.insert(key.clone()) {
-            return None;
-        }
-
-        Some(WorkReservation {
-            keys: vec![key],
-            running: self.running.clone(),
-            _permit: permit,
+        let url = &candidate.pr.html_url;
+        let Some(claim) = self
+            .claims
+            .acquire(WorkKey::PullRequest(url.to_ascii_lowercase()))
+        else {
+            report.skipped += 1;
+            return Disposition::Retry;
+        };
+        let result = match self.task_for_auto_review_candidate(&candidate).await {
+            Ok(Some(intent)) => {
+                self.dispatch(
+                    Admission::Ready(Box::new(ClaimedTask { claim, intent })),
+                    report,
+                )
+                .await
+            }
+            Ok(None) => {
+                report.skipped += 1;
+                return Disposition::Settled;
+            }
+            Err(err) => Err(err),
+        };
+        result.unwrap_or_else(|err| {
+            error!(pr = %url, error = ?err, "failed to handle pull request");
+            report.failed += 1;
+            Disposition::Retry
         })
     }
 
-    fn in_flight(&self) -> usize {
-        self.max_concurrent_requests - self.slots.available_permits()
-    }
-}
-
-struct WorkReservation {
-    keys: Vec<String>,
-    running: Arc<std::sync::Mutex<HashSet<String>>>,
-    _permit: OwnedSemaphorePermit,
-}
-
-impl WorkReservation {
-    fn add_key(&mut self, key: String) -> bool {
-        if self.keys.contains(&key) {
-            return true;
+    async fn dispatch(&self, admission: Admission, report: &mut PollReport) -> Result<Disposition> {
+        let task = match admission {
+            Admission::Ready(task) => *task,
+            other => {
+                report.skipped += 1;
+                return Ok(if matches!(other, Admission::Busy) {
+                    Disposition::Retry
+                } else {
+                    Disposition::Settled
+                });
+            }
+        };
+        let permit = match &self.workers {
+            Some(pool) => {
+                let Ok(permit) = pool.slots.clone().try_acquire_owned() else {
+                    report.skipped += 1;
+                    return Ok(Disposition::Retry);
+                };
+                Some(permit)
+            }
+            None => None,
+        };
+        if !self.can_start_task()? {
+            report.skipped += 1;
+            return Ok(Disposition::Retry);
         }
-
-        let mut running = self.running.lock().expect("work queue lock is poisoned");
-        if !running.insert(key.clone()) {
-            return false;
-        }
-        self.keys.push(key);
-        true
-    }
-}
-
-impl Drop for WorkReservation {
-    fn drop(&mut self) {
-        let mut running = self.running.lock().expect("work queue lock is poisoned");
-        for key in &self.keys {
-            running.remove(key);
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-enum TaskAssessment {
-    Ready(Box<TaskIntent>),
-    Skipped,
-}
-
-impl TaskAssessment {
-    fn is_ready(&self) -> bool {
-        matches!(self, Self::Ready(_))
-    }
-}
-
-#[derive(Clone, Debug)]
-enum TaskStartOutcome {
-    Started(Box<StartedTask>),
-    Skipped,
-}
-
-#[derive(Clone, Debug)]
-enum TaskIntent {
-    Mention {
-        notification: Notification,
-        mention: Box<CommentMention>,
-        task: AgentTask,
-    },
-    AutoReviewPullRequest {
-        pr: PullRequest,
-        task: AgentTask,
-        tree: TreeSha,
-    },
-}
-
-impl TaskIntent {
-    fn task_key(&self) -> String {
-        match self {
-            Self::Mention { task, .. } | Self::AutoReviewPullRequest { task, .. } => {
-                task_key_for_trigger(task.trigger_url())
+        match &task.intent {
+            TaskIntent::Mention { mention, .. } => {
+                self.github.mark_mention_started(mention).await?;
+                info!(mention = %mention.html_url, "started handling mention");
+            }
+            TaskIntent::AutoReviewPullRequest { pr, .. } => {
+                if let Err(err) = self.github.mark_pr_started(pr).await {
+                    warn!(pr = %pr.html_url, error = ?err, "failed to mark pull request started");
+                }
+                info!(pr = %pr.html_url, head = %pr.head, "started handling auto-review pull request");
             }
         }
-    }
-
-    fn log_task_limit_reached(&self) {
-        match self {
-            Self::Mention {
-                notification,
-                mention,
-                ..
-            } => info!(
-                notification_id = notification.id,
-                target = %mention.target.html_url(),
-                mention = %mention.html_url,
-                "skipping mention because the 24-hour task limit is reached"
-            ),
-            Self::AutoReviewPullRequest { pr, .. } => info!(
-                pr = %pr.html_url,
-                author = %pr.author,
-                "skipping auto-review pull request because the 24-hour task limit is reached"
-            ),
+        if let Some(permit) = permit {
+            report.started += 1;
+            let maid = self.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                if let Err(err) = maid.finish_task(task).await {
+                    error!(error = ?err, "failed to finish task");
+                }
+            });
+        } else {
+            self.finish_task(task).await?;
+            report.responded += 1;
         }
+        Ok(Disposition::Retry)
     }
-}
-
-#[derive(Clone, Debug)]
-enum StartedTask {
-    Mention {
-        notification: Notification,
-        mention: Box<CommentMention>,
-        task: AgentTask,
-    },
-    AutoReviewPullRequest {
-        pr: PullRequest,
-        task: AgentTask,
-        tree: TreeSha,
-    },
-}
-
-impl StartedTask {
-    fn review_kind(&self) -> ReviewKind {
-        match self {
-            Self::Mention { .. } => ReviewKind::Mention,
-            Self::AutoReviewPullRequest { .. } => ReviewKind::PullRequestOpened,
-        }
-    }
-
-    fn log_failure(&self, err: &anyhow::Error) {
-        match self {
-            Self::Mention {
-                notification,
-                mention,
-                ..
-            } => error!(
-                notification_id = notification.id,
-                target = %mention.target.html_url(),
-                mention = %mention.html_url,
-                error = ?err,
-                "failed to handle notification task"
-            ),
-            Self::AutoReviewPullRequest { pr, .. } => error!(
-                pr = %pr.html_url,
-                error = ?err,
-                "failed to handle auto-review pull request task"
-            ),
-        }
-    }
-}
-
-fn work_key(notification: &Notification) -> String {
-    notification
-        .latest_comment_url
-        .as_deref()
-        .unwrap_or(&notification.id)
-        .to_string()
-}
-
-fn notification_key(work_key: &str) -> String {
-    format!("notification:{work_key}")
-}
-
-fn task_key_for_trigger(trigger_url: &str) -> String {
-    format!("task:{trigger_url}")
 }
 
 fn is_permanent_pending_marker_error(err: &anyhow::Error) -> bool {
@@ -1390,10 +974,11 @@ fn deduplicate_auto_review_candidates(
 
 #[cfg(test)]
 mod tests {
+    mod polling;
     use super::*;
     use crate::agent::AgentKind;
     use crate::agent::AgentLabel;
-    use crate::domain::{AgentTaskOrigin, CommitSha, Issue, TreeSha};
+    use crate::domain::{CommitSha, Issue, TreeSha};
     use anyhow::{Result, anyhow};
     use chrono::{DateTime, Duration as ChronoDuration, Utc};
     use std::collections::HashMap;
@@ -1428,6 +1013,7 @@ mod tests {
         pr_started_error: Arc<StdMutex<Option<String>>>,
         started_mentions: Arc<StdMutex<Vec<String>>>,
         handled_mentions: Arc<StdMutex<HashSet<String>>>,
+        wait_for_reply: Option<(String, String)>,
         stale_pending_mentions: Arc<StdMutex<HashSet<String>>>,
     }
 
@@ -1530,18 +1116,23 @@ mod tests {
             Ok(())
         }
 
-        async fn mention_state(
+        async fn mention_status(
             &self,
             mention: &CommentMention,
             _bot_login: &str,
-        ) -> Result<ReviewState> {
+        ) -> Result<MentionStatus> {
+            if let Some((checking, first)) = &self.wait_for_reply
+                && checking == &mention.api_url
+            {
+                wait_until(|| self.handled_mentions.lock().unwrap().contains(first)).await;
+            }
             if self
                 .stale_pending_mentions
                 .lock()
                 .unwrap()
                 .contains(&mention.api_url)
             {
-                return Ok(ReviewState::Pending);
+                return Ok(MentionStatus::Original);
             }
 
             if self
@@ -1550,9 +1141,9 @@ mod tests {
                 .unwrap()
                 .contains(&mention.api_url)
             {
-                Ok(ReviewState::Handled)
+                Ok(MentionStatus::Handled)
             } else {
-                Ok(ReviewState::Pending)
+                Ok(MentionStatus::Original)
             }
         }
 
@@ -1938,6 +1529,7 @@ mod tests {
 
     fn mention_with_comment(author: &str, body: &str, comment_id: &str) -> CommentMention {
         CommentMention {
+            node_id: comment_id.to_string(),
             author: author.to_string(),
             body: body.to_string(),
             api_url: format!("https://api.github.com/repos/o/r/issues/comments/{comment_id}"),
@@ -1948,6 +1540,7 @@ mod tests {
 
     fn issue_mention(author: &str, body: &str, comment_id: &str) -> CommentMention {
         CommentMention {
+            node_id: comment_id.to_string(),
             author: author.to_string(),
             body: body.to_string(),
             api_url: format!("https://api.github.com/repos/o/r/issues/comments/{comment_id}"),
@@ -1958,6 +1551,7 @@ mod tests {
 
     fn review_mention(author: &str, body: &str, comment_id: &str) -> CommentMention {
         CommentMention {
+            node_id: comment_id.to_string(),
             author: author.to_string(),
             body: body.to_string(),
             api_url: format!("https://api.github.com/repos/o/r/pulls/comments/{comment_id}"),
@@ -2015,35 +1609,14 @@ mod tests {
     }
 
     #[test]
-    fn task_keys_allow_distinct_mentions_on_the_same_pull_request() {
-        let first_mention = mention_with_comment("dionysuzx", "@maid-bot first", "2");
-        let second_mention = mention_with_comment("dionysuzx", "@maid-bot second", "3");
-        let first = TaskIntent::Mention {
-            notification: notification_with_comment("n1", "2"),
-            task: AgentTask {
-                pr_url: first_mention.target.html_url().to_string(),
-                origin: AgentTaskOrigin::Mention {
-                    mention_url: first_mention.html_url.clone(),
-                    raw_body: first_mention.body.clone(),
-                    cleaned_text: "first".to_string(),
-                },
-            },
-            mention: Box::new(first_mention),
-        };
-        let second = TaskIntent::Mention {
-            notification: notification_with_comment("n1", "3"),
-            task: AgentTask {
-                pr_url: second_mention.target.html_url().to_string(),
-                origin: AgentTaskOrigin::Mention {
-                    mention_url: second_mention.html_url.clone(),
-                    raw_body: second_mention.body.clone(),
-                    cleaned_text: "second".to_string(),
-                },
-            },
-            mention: Box::new(second_mention),
-        };
-
-        assert_ne!(first.task_key(), second.task_key());
+    fn claims_are_exclusive_per_comment_and_release_on_drop() {
+        let claims = Claims::default();
+        let key = WorkKey::Comment("2".into());
+        let first = claims.acquire(key.clone()).unwrap();
+        assert!(claims.clone().acquire(key.clone()).is_none());
+        let _second = claims.acquire(WorkKey::Comment("3".into())).unwrap();
+        drop(first);
+        assert!(claims.acquire(key).is_some());
     }
 
     #[tokio::test]
@@ -2285,6 +1858,34 @@ mod tests {
         assert_eq!(report.skipped, 1);
         assert!(github.public_pull_requests.lock().unwrap().is_empty());
         assert!(github.posts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn finishing_during_a_thread_scan_never_restarts_the_first_mention() {
+        let first = mention_with_comment("dionysuzx", "@maid-bot first", "2");
+        let second = mention_with_comment("dionysuzx", "@maid-bot second", "3");
+        let github = FakeGithub {
+            // Let the first worker finish while GitHub is answering the
+            // status query for the second comment, before the scan returns.
+            wait_for_reply: Some((second.api_url.clone(), first.api_url.clone())),
+            ..Default::default()
+        };
+        let mut worker =
+            maid(github.clone(), idle_worktrees(), FakeAgent::default()).into_concurrent(2);
+        *github.notifications.lock().unwrap() = vec![notification_with_comment("n1", "2")];
+        *github.mentions.lock().unwrap() = Some(Ok(vec![first.clone()]));
+        assert_eq!(worker.run_once().await.unwrap().started, 1);
+
+        *github.notifications.lock().unwrap() = vec![notification_with_comment("n1", "3")];
+        *github.mentions.lock().unwrap() = Some(Ok(vec![first.clone(), second.clone()]));
+        let report = worker.run_once().await.unwrap();
+        worker.drain().await;
+        assert_eq!(
+            *github.started_mentions.lock().unwrap(),
+            vec![first.api_url, second.api_url]
+        );
+        assert_eq!(report.started, 1);
+        assert_eq!(github.posts.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
