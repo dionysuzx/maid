@@ -1,14 +1,18 @@
 use crate::{
     domain::{
-        CommentMention, CommitSha, Issue, Notification, OpenPullRequest, OpenPullRequestOrder,
-        PullRequest, RepoSlug, RequestedReviewer, ReviewState, TeamSlug, TreeSha, WorkTarget,
+        CommentMention, CommitSha, Issue, MentionStatus, Notification, OpenPullRequest,
+        OpenPullRequestOrder, PullRequest, RepoSlug, RequestedReviewer, TeamSlug, TreeSha,
+        WorkTarget,
     },
     maid::GithubClient,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, SecondsFormat, Utc};
-use reqwest::{Client, Method, StatusCode, Url, header::HeaderMap};
+use reqwest::{
+    Client, Method, StatusCode, Url,
+    header::{ETAG, HeaderMap, HeaderValue, IF_NONE_MATCH},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -21,7 +25,7 @@ use tracing::warn;
 
 const STARTED_REACTION: &str = "eyes";
 const HANDLED_REACTION: &str = "+1";
-pub const DEFAULT_GITHUB_API_REQUESTS_PER_HOUR: u32 = 1_200;
+pub const DEFAULT_GITHUB_API_REQUESTS_PER_HOUR: u32 = 3_600;
 pub const DEFAULT_GITHUB_NOTIFICATION_WINDOW_HOURS: u32 = 24;
 const MAX_RATE_LIMIT_RETRIES: usize = 5;
 
@@ -117,6 +121,8 @@ impl Default for GitHubApiRequestRate {
 
 #[derive(Clone)]
 pub struct GitHubRestClient {
+    #[cfg(test)]
+    pub(crate) fixture: Option<std::net::SocketAddr>,
     client: Client,
     token: String,
     traffic: GitHubTraffic,
@@ -150,6 +156,8 @@ impl GitHubRestClient {
         }
 
         Self {
+            #[cfg(test)]
+            fixture: None,
             client: builder
                 .build()
                 .expect("GitHub HTTP client configuration should be valid"),
@@ -158,6 +166,18 @@ impl GitHubRestClient {
             notifications: NotificationPolling::default(),
             notification_window,
         }
+    }
+
+    pub(crate) fn request_spacing(&self) -> Duration {
+        self.traffic.interval
+    }
+
+    /// A live configuration reload can change the pacing for future requests,
+    /// but it cannot cancel a wait already imposed on this bot.
+    pub(crate) fn inherit_limits(&mut self, previous: &Self) {
+        self.notifications = previous.notifications.clone();
+        self.traffic.backoff_until = previous.traffic.backoff_until.clone();
+        self.traffic.next_request_at = previous.traffic.next_request_at.clone();
     }
 
     async fn get<T>(&self, url: &str) -> Result<T>
@@ -205,6 +225,13 @@ impl GitHubRestClient {
         T: for<'de> Deserialize<'de>,
         B: Serialize + Sync + ?Sized,
     {
+        #[cfg(test)]
+        let url = match self.fixture {
+            Some(addr) => url.replacen("https://api.github.com", &format!("http://{addr}"), 1),
+            None => url.to_owned(),
+        };
+        #[cfg(test)]
+        let url = url.as_str();
         let method_for_error = method.clone();
         let max_retries = policy.max_retries();
         for attempt in 0..=max_retries {
@@ -234,6 +261,11 @@ impl GitHubRestClient {
 
             let status = response.status();
             let response_headers = response.headers().clone();
+            if status == StatusCode::NOT_MODIFIED && headers.contains_key(IF_NONE_MATCH) {
+                return Ok(GitHubResponse::NotModified {
+                    headers: response_headers,
+                });
+            }
             if status == StatusCode::NO_CONTENT || status == StatusCode::RESET_CONTENT {
                 let body = serde_json::from_str("null")
                     .context("failed to decode empty GitHub response")?;
@@ -342,13 +374,7 @@ impl GithubClient for GitHubRestClient {
             return Ok(None);
         };
 
-        Ok(Some(CommentMention {
-            author: comment.user.login,
-            body: comment.body,
-            api_url: comment_url.to_string(),
-            html_url: comment.html_url,
-            target,
-        }))
+        Ok(Some(comment_mention(comment, &target)))
     }
 
     async fn mentions_for(&self, notification: &Notification) -> Result<Vec<CommentMention>> {
@@ -456,19 +482,28 @@ impl GithubClient for GitHubRestClient {
             .await
     }
 
-    async fn mention_state(
+    async fn mention_status(
         &self,
         mention: &CommentMention,
         bot_login: &str,
-    ) -> Result<ReviewState> {
-        if self
-            .mention_has_reaction(mention, bot_login, HANDLED_REACTION)
+    ) -> Result<MentionStatus> {
+        // REST timestamps cannot distinguish an edit in the same second as
+        // creation. Verify every candidate in the same read as the reaction.
+        let body = serde_json::json!({
+            "query": COMMENT_QUERY,
+            "variables": { "id": mention.node_id },
+        });
+        let response: CommentResponse = self
+            .request(
+                Method::POST,
+                "https://api.github.com/graphql",
+                Some(&body),
+                HeaderMap::new(),
+                RateLimitPolicy::Wait,
+            )
             .await?
-        {
-            Ok(ReviewState::Handled)
-        } else {
-            Ok(ReviewState::Pending)
-        }
+            .into_json()?;
+        response.status(mention, bot_login)
     }
 
     async fn mark_mention_started(&self, mention: &CommentMention) -> Result<()> {
@@ -519,20 +554,136 @@ impl GithubClient for GitHubRestClient {
     }
 }
 
+/// The validator and decoded first page belong to one exact URL. A 304 still
+/// leaves work to consider when all review slots were busy on the last pass.
+pub(crate) struct Listing<T> {
+    url: String,
+    etag: Option<HeaderValue>,
+    pub items: Vec<T>,
+}
+
+impl<T: PartialEq> Listing<T> {
+    fn new(url: String) -> Self {
+        Self {
+            url,
+            etag: None,
+            items: Vec::new(),
+        }
+    }
+
+    async fn refresh_from<A: for<'de> Deserialize<'de>>(
+        &mut self,
+        client: &GitHubRestClient,
+        decode: impl Fn(A) -> Result<T>,
+    ) -> Result<bool> {
+        let mut headers = HeaderMap::new();
+        if let Some(tag) = &self.etag {
+            headers.insert(IF_NONE_MATCH, tag.clone());
+        }
+        match client
+            .request::<Vec<A>, _>(
+                Method::GET,
+                &self.url,
+                Option::<&()>::None,
+                headers,
+                RateLimitPolicy::Wait,
+            )
+            .await?
+        {
+            GitHubResponse::NotModified { headers } => {
+                if let Some(tag) = headers.get(ETAG) {
+                    self.etag = Some(tag.clone());
+                }
+                Ok(false)
+            }
+            GitHubResponse::Json { body, headers } => {
+                let items = body.into_iter().map(decode).collect::<Result<Vec<_>>>()?;
+                let changed = self.items != items;
+                self.items = items;
+                self.etag = headers.get(ETAG).cloned();
+                Ok(changed)
+            }
+        }
+    }
+}
+
+impl Listing<OpenPullRequest> {
+    pub fn pulls(repo: &RepoSlug, order: OpenPullRequestOrder) -> Self {
+        Self::new(open_pull_requests_url(repo, order))
+    }
+
+    pub async fn refresh(&mut self, client: &GitHubRestClient) -> Result<bool> {
+        self.refresh_from(client, GitHubRestClient::open_pull_request_from_api)
+            .await
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CommentKind {
+    Conversation,
+    Inline,
+}
+
+impl Listing<ApiComment> {
+    pub fn comments(repo: &RepoSlug, kind: CommentKind) -> Self {
+        let path = match kind {
+            CommentKind::Conversation => "issues",
+            CommentKind::Inline => "pulls",
+        };
+        Self::new(format!(
+            "https://api.github.com/repos/{repo}/{path}/comments?sort=updated&direction=desc&per_page=50"
+        ))
+    }
+
+    pub async fn refresh(&mut self, client: &GitHubRestClient) -> Result<bool> {
+        self.refresh_from(client, Ok).await
+    }
+}
+
+impl ApiComment {
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+    pub fn author(&self) -> &str {
+        &self.user.login
+    }
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+    pub fn updated_at(&self) -> Option<DateTime<Utc>> {
+        timestamp_from_api(self.updated_at.as_deref().unwrap_or(&self.created_at))
+    }
+
+    pub async fn resolve(&self, client: &GitHubRestClient) -> Result<CommentMention> {
+        let url = self
+            .pull_request_url
+            .as_deref()
+            .or(self.issue_url.as_deref())
+            .context("comment has no parent")?;
+        let target = client
+            .target_for_subject_url(url)
+            .await?
+            .context("unknown comment parent")?;
+        Ok(comment_mention(self.clone(), &target))
+    }
+}
+
 enum GitHubResponse<T> {
+    NotModified { headers: HeaderMap },
     Json { body: T, headers: HeaderMap },
 }
 
 impl<T> GitHubResponse<T> {
     fn headers(&self) -> &HeaderMap {
         match self {
-            Self::Json { headers, .. } => headers,
+            Self::Json { headers, .. } | Self::NotModified { headers } => headers,
         }
     }
 
     fn into_json(self) -> Result<T> {
         match self {
             Self::Json { body, .. } => Ok(body),
+            Self::NotModified { .. } => bail!("expected a GitHub response body"),
         }
     }
 }
@@ -790,20 +941,49 @@ mod tests {
         assert!(!client.traffic.backoff_delay().await.is_zero());
     }
 
+    #[tokio::test]
+    async fn reloading_the_request_rate_keeps_outstanding_github_waits() {
+        let old = GitHubRestClient::new("token");
+        let mut headers = HeaderMap::new();
+        headers.insert("x-poll-interval", HeaderValue::from_static("60"));
+        old.notifications.record_headers(&headers).await;
+        old.traffic
+            .wait_for_turn(RateLimitPolicy::Wait)
+            .await
+            .unwrap();
+        old.traffic.back_off(Duration::from_secs(30)).await;
+
+        let mut new = GitHubRestClient::with_options(
+            "token",
+            None,
+            GitHubApiRequestRate::per_hour(1200).unwrap(),
+            Default::default(),
+        );
+        new.inherit_limits(&old);
+        assert_eq!(new.request_spacing(), Duration::from_secs(3));
+        assert!(!new.traffic.request_slot_delay().await.is_zero());
+        assert!(
+            new.traffic
+                .wait_for_turn(RateLimitPolicy::Skip)
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(10),
+                new.notifications.wait_until_allowed()
+            )
+            .await
+            .is_err()
+        );
+    }
+
     #[test]
     fn secondary_backoff_is_bounded_exponential() {
         assert_eq!(secondary_backoff(0), Duration::from_secs(60));
         assert_eq!(secondary_backoff(1), Duration::from_secs(120));
         assert_eq!(secondary_backoff(4), Duration::from_secs(960));
         assert_eq!(secondary_backoff(5), Duration::from_secs(960));
-    }
-
-    #[test]
-    fn builds_reaction_page_urls() {
-        assert_eq!(
-            reaction_page_url("https://api.github.com/repos/o/r/issues/1/reactions", 2),
-            "https://api.github.com/repos/o/r/issues/1/reactions?per_page=100&page=2"
-        );
     }
 
     #[test]
@@ -1005,10 +1185,12 @@ mod tests {
 
     fn api_comment(url: &str, html_url: &str, created_at: &str) -> ApiComment {
         ApiComment {
+            node_id: url.to_string(),
             url: url.to_string(),
             body: "@maid-bot review".to_string(),
             html_url: html_url.to_string(),
             created_at: created_at.to_string(),
+            updated_at: None,
             user: ApiUser {
                 login: "dionysuzx".to_string(),
             },
@@ -1335,20 +1517,6 @@ impl GitHubRestClient {
         })
     }
 
-    async fn mention_has_reaction(
-        &self,
-        mention: &CommentMention,
-        bot_login: &str,
-        content: &str,
-    ) -> Result<bool> {
-        self.reactions_include(
-            &format!("{}/reactions", mention.api_url),
-            bot_login,
-            content,
-        )
-        .await
-    }
-
     async fn add_reaction(&self, mention: &CommentMention, content: &str) -> Result<()> {
         self.add_reaction_to_api_url(&mention.api_url, content)
             .await
@@ -1357,30 +1525,6 @@ impl GitHubRestClient {
     async fn add_reaction_to_api_url(&self, api_url: &str, content: &str) -> Result<()> {
         let url = format!("{api_url}/reactions");
         self.post_json(&url, &PostReaction { content }).await
-    }
-
-    async fn reactions_include(
-        &self,
-        reactions_url: &str,
-        bot_login: &str,
-        content: &str,
-    ) -> Result<bool> {
-        for page in 1.. {
-            let reactions = self
-                .get::<Vec<ApiReaction>>(&reaction_page_url(reactions_url, page))
-                .await?;
-            let done = reactions.len() < 100;
-            if reactions.into_iter().any(|reaction| {
-                reaction.content == content && reaction.user.login.eq_ignore_ascii_case(bot_login)
-            }) {
-                return Ok(true);
-            }
-            if done {
-                return Ok(false);
-            }
-        }
-
-        Ok(false)
     }
 }
 
@@ -1395,10 +1539,6 @@ fn public_pull_request_url(item: ApiIssue, repo: &ApiRepo) -> Result<Option<Stri
             .ok_or_else(|| anyhow!("pull request search result has no pull request URL"))?
             .url,
     ))
-}
-
-fn reaction_page_url(reactions_url: &str, page: u64) -> String {
-    format!("{reactions_url}?per_page=100&page={page}")
 }
 
 fn open_pull_requests_url(repo: &RepoSlug, order: OpenPullRequestOrder) -> String {
@@ -1501,6 +1641,7 @@ fn comment_url(notification: &Notification) -> Option<&str> {
 
 fn comment_mention(comment: ApiComment, target: &WorkTarget) -> CommentMention {
     CommentMention {
+        node_id: comment.node_id,
         author: comment.user.login,
         body: comment.body,
         api_url: comment.url,
@@ -1526,26 +1667,115 @@ struct ApiNotificationSubject {
     latest_comment_url: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct ApiComment {
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(crate) struct ApiComment {
+    node_id: String,
     url: String,
     body: String,
     html_url: String,
     created_at: String,
+    #[serde(default)]
+    updated_at: Option<String>,
     user: ApiUser,
     issue_url: Option<String>,
     pull_request_url: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 struct ApiUser {
     login: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct ApiReaction {
+const COMMENT_QUERY: &str = r#"
+query($id: ID!) {
+  viewer { login }
+  node(id: $id) {
+    ... on Comment {
+      author { __typename login }
+      body
+      editor { __typename login }
+      lastEditedAt
+    }
+    ... on Reactable { reactionGroups { content viewerHasReacted } }
+  }
+}
+"#;
+
+#[derive(Deserialize)]
+struct CommentResponse {
+    #[serde(default)]
+    errors: Vec<serde::de::IgnoredAny>,
+    data: CommentData,
+}
+
+#[derive(Deserialize)]
+struct CommentData {
+    viewer: ApiUser,
+    node: CommentRevision,
+}
+
+// REST identifies GitHub Apps as "name[bot]". GraphQL can return the
+// same login for a Bot and a User, so keep their identities distinct.
+#[derive(Deserialize)]
+#[serde(tag = "__typename")]
+enum CommentActor {
+    User { login: String },
+    Bot { login: String },
+}
+
+impl CommentActor {
+    fn rest_login(self) -> String {
+        match self {
+            Self::Bot { login } if !login.ends_with("[bot]") => format!("{login}[bot]"),
+            Self::User { login } | Self::Bot { login } => login,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CommentRevision {
+    author: CommentActor,
+    body: String,
+    // Both fields must be explicitly null to identify an original comment.
+    #[serde(deserialize_with = "Option::deserialize")]
+    editor: Option<CommentActor>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    last_edited_at: Option<String>,
+    reaction_groups: Vec<ReactionGroup>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReactionGroup {
     content: String,
-    user: ApiUser,
+    viewer_has_reacted: bool,
+}
+
+impl CommentResponse {
+    fn status(self, mention: &CommentMention, bot_login: &str) -> Result<MentionStatus> {
+        if !self.errors.is_empty() || !self.data.viewer.login.eq_ignore_ascii_case(bot_login) {
+            bail!("GitHub could not verify the comment for the configured bot");
+        }
+        let node = self.data.node;
+        let author = node.author.rest_login();
+        if !author.eq_ignore_ascii_case(&mention.author) || node.body != mention.body {
+            bail!("comment changed during verification");
+        }
+        let thumbs_up = node
+            .reaction_groups
+            .iter()
+            .find(|group| group.content == "THUMBS_UP")
+            .context("missing GitHub thumbs-up reaction group")?;
+        if thumbs_up.viewer_has_reacted {
+            return Ok(MentionStatus::Handled);
+        }
+        Ok(match (node.last_edited_at, node.editor) {
+            (None, None) => MentionStatus::Original,
+            (Some(_), Some(editor)) => MentionStatus::EditedBy(editor.rest_login()),
+            _ => MentionStatus::UnknownEditor,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]

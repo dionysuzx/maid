@@ -23,6 +23,38 @@ just config  # edit it; config.example.toml documents every option
 just start   # then: just status, just logs, just stop
 ```
 
+## How quickly Maid picks up work
+
+Maid checks each repository in `auto_review_repos` directly with the bot's
+existing GitHub credentials. No GitHub App, repository changes, webhook
+receiver or admin access is needed. Maid checks open PRs, issue and PR
+conversation comments, and inline review comments. The comment's last update
+must fall within `github_notification_window_hours`, including on startup.
+
+For both repository polling and notifications, Maid checks the comment
+author and latest editor against `master_accounts`. It uses the bot's GitHub
+GraphQL access to verify the exact text and check for a prior 👍 reaction
+in one read. Maid skips edits from unknown or untrusted editors. If GitHub
+cannot verify the comment or its text changed during discovery, Maid waits
+for a later poll before acting.
+
+Each endpoint targets a three-second interval for the first minute after
+startup or repository activity, then five seconds while idle. Maid reuses
+GitHub's ETags and keeps the last page in memory so it can retry work when
+a review slot opens. Each listing covers the first 50 entries. Maid keeps
+checking notifications across repositories at GitHub's requested interval
+and searches for public PRs by configured author once a minute.
+
+All requests, including unchanged checks, share `github_api_requests_per_hour`.
+The default is 3600 (one request per second). Existing explicit settings
+still apply. At 1200, three requests take at least nine seconds of budget.
+A repository needs three checks per pass, or four with requested reviewers
+and `continuous_review = false`. The startup log shows `minimum_pass_seconds`
+for all configured repositories together. More repositories, API backoffs, and busy
+workers can increase latency. Once Maid finds eligible work, it prioritizes
+the checks and 👀 reaction over further discovery. The reaction indicates
+that a review slot is available and Maid is starting work.
+
 ## Watch agents in Rex
 
 To open one background tab per agent for both reviews and mentions, run the
