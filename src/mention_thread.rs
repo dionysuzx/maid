@@ -258,6 +258,7 @@ mod tests {
 
     fn mention(author: &str, body: &str, comment_id: &str) -> CommentMention {
         CommentMention {
+            node_id: comment_id.to_string(),
             author: author.to_string(),
             body: body.to_string(),
             api_url: format!("https://api.github.com/repos/o/r/issues/comments/{comment_id}"),

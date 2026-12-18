@@ -17,7 +17,14 @@ enum Page {
     Comments {
         listing: Listing<ApiComment>,
         handled: HashSet<String>,
+        rejected: HashSet<String>,
     },
+}
+
+enum Admission {
+    Handled,
+    Rejected,
+    Retry,
 }
 
 struct Feed {
@@ -110,6 +117,7 @@ impl<R: Worktrees + Clone + 'static> ConcurrentMaid<GitHubRestClient, R> {
                 add(Page::Comments {
                     listing: Listing::comments(repo, kind),
                     handled: HashSet::new(),
+                    rejected: HashSet::new(),
                 });
             }
         }
@@ -218,13 +226,21 @@ impl<R: Worktrees + Clone + 'static> ConcurrentMaid<GitHubRestClient, R> {
                     *retry = self.handle_candidates(candidates, &mut report).await;
                 }
             }
-            Page::Comments { listing, handled } => {
+            Page::Comments {
+                listing,
+                handled,
+                rejected,
+            } => {
                 if changed {
+                    // An editor can change on the next revision. Never mark
+                    // an unauthorized revision as permanently handled.
+                    rejected.clear();
                     handled.retain(|url| listing.items.iter().any(|c| c.url() == url));
                 }
                 let now = Utc::now();
                 for comment in &listing.items {
                     if handled.contains(comment.url())
+                        || rejected.contains(comment.url())
                         || !is_recent(comment, now, self.maid.review_request_window)
                     {
                         continue;
@@ -249,10 +265,14 @@ impl<R: Worktrees + Clone + 'static> ConcurrentMaid<GitHubRestClient, R> {
                         .admit_comment(comment, request, reservation, &mut report)
                         .await
                     {
-                        Ok(true) => {
+                        Ok(Admission::Handled) => {
                             handled.insert(comment.url().to_owned());
                         }
-                        Ok(false) => {}
+                        Ok(Admission::Rejected) => {
+                            rejected.insert(comment.url().to_owned());
+                            report.skipped += 1;
+                        }
+                        Ok(Admission::Retry) => {}
                         Err(err) => {
                             error!(comment = comment.url(), error = ?err, "comment poll failed");
                             report.failed += 1;
@@ -273,9 +293,11 @@ impl<R: Worktrees + Clone + 'static> ConcurrentMaid<GitHubRestClient, R> {
         request: MentionRequest,
         reservation: WorkReservation,
         report: &mut PollReport,
-    ) -> Result<bool> {
+    ) -> Result<Admission> {
         let mention = comment.resolve(&self.maid.github).await?;
-        let observation = self.maid.observe_mention(mention, request).await?;
+        let Some(observation) = self.maid.observe_mention(mention, request).await? else {
+            return Ok(Admission::Rejected);
+        };
         let plan = plan_mention_thread(MentionThread::from_observations(vec![observation]));
         let assessments = self
             .maid
@@ -284,7 +306,11 @@ impl<R: Worktrees + Clone + 'static> ConcurrentMaid<GitHubRestClient, R> {
         let handled = !assessments.iter().any(TaskAssessment::is_ready);
         self.handle_assessments(assessments, Some(reservation), report)
             .await;
-        Ok(handled)
+        Ok(if handled {
+            Admission::Handled
+        } else {
+            Admission::Retry
+        })
     }
 }
 
@@ -305,6 +331,7 @@ mod tests {
                 page: Page::Comments {
                     listing: Listing::comments(&repo, CommentKind::Inline),
                     handled: HashSet::new(),
+                    rejected: HashSet::new(),
                 },
                 repo,
                 due: now + delay,
@@ -335,7 +362,7 @@ mod tests {
         let window = ChronoDuration::hours(24);
         let recent = |updated_at: &str| {
             let comment = serde_json::from_value(serde_json::json!({
-                "url":"u","html_url":"h","user":{"login":"a"},"body":"@maid-bot",
+                "node_id":"node","url":"u","html_url":"h","user":{"login":"a"},"body":"@maid-bot",
                 "created_at": (now - window - window).to_rfc3339(),
                 "updated_at": updated_at,
             }))

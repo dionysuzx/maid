@@ -7,8 +7,9 @@ use crate::auto_review::{
     classify_auto_review_author,
 };
 use crate::domain::{
-    AgentTask, CommentMention, MentionRequest, Notification, OpenPullRequest, OpenPullRequestOrder,
-    PromptTemplates, PullRequest, RepoSlug, RequestedReviewer, ReviewState, TreeSha, WorkTarget,
+    AgentTask, CommentMention, MentionRequest, MentionStatus, Notification, OpenPullRequest,
+    OpenPullRequestOrder, PromptTemplates, PullRequest, RepoSlug, RequestedReviewer, ReviewState,
+    TreeSha, WorkTarget,
 };
 use crate::handled_marker::{
     MemoryPendingHandledMarkerStore, PendingHandledMarker, PendingHandledMarkerStore,
@@ -50,8 +51,11 @@ pub trait GithubClient: Send + Sync {
     async fn head_tree(&self, pr: &PullRequest) -> Result<TreeSha>;
     async fn post_comment(&self, target: &WorkTarget, body: &str) -> Result<()>;
     async fn post_pr_comment(&self, pr: &PullRequest, body: &str) -> Result<()>;
-    async fn mention_state(&self, mention: &CommentMention, bot_login: &str)
-    -> Result<ReviewState>;
+    async fn mention_status(
+        &self,
+        mention: &CommentMention,
+        bot_login: &str,
+    ) -> Result<MentionStatus>;
     async fn mark_mention_started(&self, mention: &CommentMention) -> Result<()>;
     async fn mark_mention_handled(&self, mention: &CommentMention) -> Result<()>;
     /// Tells the author Maid is reviewing. Best effort; reviewed-heads.json is the record.
@@ -486,18 +490,23 @@ where
         let mut observations = Vec::new();
 
         for mention in mentions {
-            if let Some(request) = self.mention_request(&mention.author, &mention.body)? {
-                observations.push(self.observe_mention(mention, request).await?);
+            if let Some(request) = self.mention_request(&mention.author, &mention.body)?
+                && let Some(observation) = self.observe_mention(mention, request).await?
+            {
+                observations.push(observation);
             }
         }
 
         Ok(MentionThread::from_observations(observations))
     }
 
+    fn trusted_account(&self, login: &str) -> bool {
+        !login.eq_ignore_ascii_case(&self.bot_login)
+            && self.master_accounts.contains(&login.to_ascii_lowercase())
+    }
+
     fn mention_request(&self, author: &str, body: &str) -> Result<Option<MentionRequest>> {
-        if author.eq_ignore_ascii_case(&self.bot_login)
-            || !self.master_accounts.contains(&author.to_ascii_lowercase())
-        {
+        if !self.trusted_account(author) {
             return Ok(None);
         }
         MentionRequest::parse(body, &self.bot_login)
@@ -507,17 +516,29 @@ where
         &self,
         mention: CommentMention,
         request: MentionRequest,
-    ) -> Result<MentionObservation> {
-        let state = self.github.mention_state(&mention, &self.bot_login).await?;
+    ) -> Result<Option<MentionObservation>> {
+        let state = match self
+            .github
+            .mention_status(&mention, &self.bot_login)
+            .await?
+        {
+            MentionStatus::Handled => ReviewState::Handled,
+            MentionStatus::Original => ReviewState::Pending,
+            MentionStatus::EditedBy(login) if self.trusted_account(&login) => ReviewState::Pending,
+            MentionStatus::EditedBy(_) | MentionStatus::UnknownEditor => {
+                info!(mention = %mention.html_url, "skipping mention without a trusted editor");
+                return Ok(None);
+            }
+        };
         let marker = PendingHandledMarker::for_mention(&mention);
         let has_pending_marker = self.pending_handled_markers.contains(&marker)?;
 
-        Ok(MentionObservation::new(
+        Ok(Some(MentionObservation::new(
             mention,
             request,
             state,
             has_pending_marker,
-        ))
+        )))
     }
 
     async fn apply_mention_thread_plan(
@@ -612,7 +633,10 @@ where
                 &self.bot_login,
             ));
         };
-        let state = self.github.mention_state(latest, &self.bot_login).await?;
+        let state = match self.github.mention_status(latest, &self.bot_login).await? {
+            MentionStatus::Handled => ReviewState::Handled,
+            _ => ReviewState::Pending,
+        };
 
         Ok(choose_mention_thread_read(
             latest,
@@ -1506,18 +1530,18 @@ mod tests {
             Ok(())
         }
 
-        async fn mention_state(
+        async fn mention_status(
             &self,
             mention: &CommentMention,
             _bot_login: &str,
-        ) -> Result<ReviewState> {
+        ) -> Result<MentionStatus> {
             if self
                 .stale_pending_mentions
                 .lock()
                 .unwrap()
                 .contains(&mention.api_url)
             {
-                return Ok(ReviewState::Pending);
+                return Ok(MentionStatus::Original);
             }
 
             if self
@@ -1526,9 +1550,9 @@ mod tests {
                 .unwrap()
                 .contains(&mention.api_url)
             {
-                Ok(ReviewState::Handled)
+                Ok(MentionStatus::Handled)
             } else {
-                Ok(ReviewState::Pending)
+                Ok(MentionStatus::Original)
             }
         }
 
@@ -1906,6 +1930,7 @@ mod tests {
 
     fn mention_with_comment(author: &str, body: &str, comment_id: &str) -> CommentMention {
         CommentMention {
+            node_id: comment_id.to_string(),
             author: author.to_string(),
             body: body.to_string(),
             api_url: format!("https://api.github.com/repos/o/r/issues/comments/{comment_id}"),
@@ -1916,6 +1941,7 @@ mod tests {
 
     fn issue_mention(author: &str, body: &str, comment_id: &str) -> CommentMention {
         CommentMention {
+            node_id: comment_id.to_string(),
             author: author.to_string(),
             body: body.to_string(),
             api_url: format!("https://api.github.com/repos/o/r/issues/comments/{comment_id}"),
@@ -1926,6 +1952,7 @@ mod tests {
 
     fn review_mention(author: &str, body: &str, comment_id: &str) -> CommentMention {
         CommentMention {
+            node_id: comment_id.to_string(),
             author: author.to_string(),
             body: body.to_string(),
             api_url: format!("https://api.github.com/repos/o/r/pulls/comments/{comment_id}"),

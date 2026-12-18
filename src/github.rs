@@ -1,7 +1,8 @@
 use crate::{
     domain::{
-        CommentMention, CommitSha, Issue, Notification, OpenPullRequest, OpenPullRequestOrder,
-        PullRequest, RepoSlug, RequestedReviewer, ReviewState, TeamSlug, TreeSha, WorkTarget,
+        CommentMention, CommitSha, Issue, MentionStatus, Notification, OpenPullRequest,
+        OpenPullRequestOrder, PullRequest, RepoSlug, RequestedReviewer, TeamSlug, TreeSha,
+        WorkTarget,
     },
     maid::GithubClient,
 };
@@ -373,13 +374,7 @@ impl GithubClient for GitHubRestClient {
             return Ok(None);
         };
 
-        Ok(Some(CommentMention {
-            author: comment.user.login,
-            body: comment.body,
-            api_url: comment_url.to_string(),
-            html_url: comment.html_url,
-            target,
-        }))
+        Ok(Some(comment_mention(comment, &target)))
     }
 
     async fn mentions_for(&self, notification: &Notification) -> Result<Vec<CommentMention>> {
@@ -487,19 +482,28 @@ impl GithubClient for GitHubRestClient {
             .await
     }
 
-    async fn mention_state(
+    async fn mention_status(
         &self,
         mention: &CommentMention,
         bot_login: &str,
-    ) -> Result<ReviewState> {
-        if self
-            .mention_has_reaction(mention, bot_login, HANDLED_REACTION)
+    ) -> Result<MentionStatus> {
+        // REST timestamps cannot distinguish an edit in the same second as
+        // creation. Verify every candidate in the same read as the reaction.
+        let body = serde_json::json!({
+            "query": COMMENT_QUERY,
+            "variables": { "id": mention.node_id },
+        });
+        let response: CommentResponse = self
+            .request(
+                Method::POST,
+                "https://api.github.com/graphql",
+                Some(&body),
+                HeaderMap::new(),
+                RateLimitPolicy::Wait,
+            )
             .await?
-        {
-            Ok(ReviewState::Handled)
-        } else {
-            Ok(ReviewState::Pending)
-        }
+            .into_json()?;
+        response.status(mention, bot_login)
     }
 
     async fn mark_mention_started(&self, mention: &CommentMention) -> Result<()> {
@@ -983,14 +987,6 @@ mod tests {
     }
 
     #[test]
-    fn builds_reaction_page_urls() {
-        assert_eq!(
-            reaction_page_url("https://api.github.com/repos/o/r/issues/1/reactions", 2),
-            "https://api.github.com/repos/o/r/issues/1/reactions?per_page=100&page=2"
-        );
-    }
-
-    #[test]
     fn builds_recent_participating_notification_page_urls() {
         assert_eq!(
             notification_page_url("2026-06-08T04:00:00Z", 2),
@@ -1189,6 +1185,7 @@ mod tests {
 
     fn api_comment(url: &str, html_url: &str, created_at: &str) -> ApiComment {
         ApiComment {
+            node_id: url.to_string(),
             url: url.to_string(),
             body: "@maid-bot review".to_string(),
             html_url: html_url.to_string(),
@@ -1520,20 +1517,6 @@ impl GitHubRestClient {
         })
     }
 
-    async fn mention_has_reaction(
-        &self,
-        mention: &CommentMention,
-        bot_login: &str,
-        content: &str,
-    ) -> Result<bool> {
-        self.reactions_include(
-            &format!("{}/reactions", mention.api_url),
-            bot_login,
-            content,
-        )
-        .await
-    }
-
     async fn add_reaction(&self, mention: &CommentMention, content: &str) -> Result<()> {
         self.add_reaction_to_api_url(&mention.api_url, content)
             .await
@@ -1542,30 +1525,6 @@ impl GitHubRestClient {
     async fn add_reaction_to_api_url(&self, api_url: &str, content: &str) -> Result<()> {
         let url = format!("{api_url}/reactions");
         self.post_json(&url, &PostReaction { content }).await
-    }
-
-    async fn reactions_include(
-        &self,
-        reactions_url: &str,
-        bot_login: &str,
-        content: &str,
-    ) -> Result<bool> {
-        for page in 1.. {
-            let reactions = self
-                .get::<Vec<ApiReaction>>(&reaction_page_url(reactions_url, page))
-                .await?;
-            let done = reactions.len() < 100;
-            if reactions.into_iter().any(|reaction| {
-                reaction.content == content && reaction.user.login.eq_ignore_ascii_case(bot_login)
-            }) {
-                return Ok(true);
-            }
-            if done {
-                return Ok(false);
-            }
-        }
-
-        Ok(false)
     }
 }
 
@@ -1580,10 +1539,6 @@ fn public_pull_request_url(item: ApiIssue, repo: &ApiRepo) -> Result<Option<Stri
             .ok_or_else(|| anyhow!("pull request search result has no pull request URL"))?
             .url,
     ))
-}
-
-fn reaction_page_url(reactions_url: &str, page: u64) -> String {
-    format!("{reactions_url}?per_page=100&page={page}")
 }
 
 fn open_pull_requests_url(repo: &RepoSlug, order: OpenPullRequestOrder) -> String {
@@ -1686,6 +1641,7 @@ fn comment_url(notification: &Notification) -> Option<&str> {
 
 fn comment_mention(comment: ApiComment, target: &WorkTarget) -> CommentMention {
     CommentMention {
+        node_id: comment.node_id,
         author: comment.user.login,
         body: comment.body,
         api_url: comment.url,
@@ -1713,6 +1669,7 @@ struct ApiNotificationSubject {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct ApiComment {
+    node_id: String,
     url: String,
     body: String,
     html_url: String,
@@ -1729,10 +1686,72 @@ struct ApiUser {
     login: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct ApiReaction {
+const COMMENT_QUERY: &str = r#"
+query($id: ID!) {
+  viewer { login }
+  node(id: $id) {
+    ... on Comment { author { login } body editor { login } lastEditedAt }
+    ... on Reactable { reactionGroups { content viewerHasReacted } }
+  }
+}
+"#;
+
+#[derive(Deserialize)]
+struct CommentResponse {
+    #[serde(default)]
+    errors: Vec<serde::de::IgnoredAny>,
+    data: CommentData,
+}
+
+#[derive(Deserialize)]
+struct CommentData {
+    viewer: ApiUser,
+    node: CommentRevision,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CommentRevision {
+    author: ApiUser,
+    body: String,
+    // Both fields must be explicitly null to identify an original comment.
+    #[serde(deserialize_with = "Option::deserialize")]
+    editor: Option<ApiUser>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    last_edited_at: Option<String>,
+    reaction_groups: Vec<ReactionGroup>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReactionGroup {
     content: String,
-    user: ApiUser,
+    viewer_has_reacted: bool,
+}
+
+impl CommentResponse {
+    fn status(self, mention: &CommentMention, bot_login: &str) -> Result<MentionStatus> {
+        if !self.errors.is_empty() || !self.data.viewer.login.eq_ignore_ascii_case(bot_login) {
+            bail!("GitHub could not verify the comment for the configured bot");
+        }
+        let node = self.data.node;
+        if !node.author.login.eq_ignore_ascii_case(&mention.author) || node.body != mention.body {
+            bail!("comment changed during verification");
+        }
+        let thumbs_up = node
+            .reaction_groups
+            .iter()
+            .find(|group| group.content == "THUMBS_UP")
+            .context("missing GitHub thumbs-up reaction group")?;
+        if thumbs_up.viewer_has_reacted {
+            return Ok(MentionStatus::Handled);
+        }
+        Ok(match (node.last_edited_at, node.editor) {
+            (None, None) => MentionStatus::Original,
+            (Some(_), Some(editor)) => MentionStatus::EditedBy(editor.login),
+            _ => MentionStatus::UnknownEditor,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]

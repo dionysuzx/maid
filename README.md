@@ -28,9 +28,15 @@ just start   # then: just status, just logs, just stop
 Maid checks each repository in `auto_review_repos` directly with the bot's
 existing GitHub credentials. No GitHub App, repository changes, webhook
 receiver or admin access is needed. Maid checks open PRs, issue and PR
-conversation comments, and inline review comments. Only mentions from
-`master_accounts` qualify. The comment's last update must fall within
-`github_notification_window_hours`, including on startup.
+conversation comments, and inline review comments. The comment's last update
+must fall within `github_notification_window_hours`, including on startup.
+
+For both repository polling and notifications, Maid checks the comment
+author and latest editor against `master_accounts`. It uses the bot's GitHub
+GraphQL access to verify the exact text and check for a prior 👍 reaction
+in one read. Maid skips edits from unknown or untrusted editors. If GitHub
+cannot verify the comment or its text changed during discovery, Maid waits
+for a later poll before acting.
 
 Each endpoint targets a three-second interval for the first minute after
 startup or repository activity, then five seconds while idle. Maid reuses

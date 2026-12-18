@@ -55,7 +55,7 @@ async fn conditional_get_keeps_last_good_page_and_replaces_or_clears_its_validat
     let github = client(&listener);
     let mut replies = [
         (None, ok("etag: W/\"A\"\r\n", json!([{
-            "url":"u","html_url":"h","body":"first","user":{"login":"a"},"created_at":"2026-01-01T00:00:00Z"
+            "node_id":"node","url":"u","html_url":"h","body":"first","user":{"login":"a"},"created_at":"2026-01-01T00:00:00Z"
         }]))),
         (Some("W/\"A\""), "HTTP/1.1 304 Not Modified\r\netag: \"B\"\r\nconnection: close\r\n\r\n".to_owned()),
         (Some("\"B\""), ok("etag: \"bad\"\r\n","[{}]")),
@@ -105,12 +105,24 @@ fn comment(inline: bool) -> serde_json::Value {
         "issue_url"
     };
     json!({
+        "node_id":kind,
         "url":format!("https://api.github.com/repos/o/r/{kind}/comments/2"),
         "html_url":format!("https://github.com/o/r/pull/1#{kind}-2"),
         "body":format!("@maid-bot {kind}"),"user":{"login":"Dionysuzx"},
         "created_at":Utc::now().to_rfc3339(),
         (parent):format!("https://api.github.com/repos/o/r/{kind}/1")
     })
+}
+
+fn revision(comment: &serde_json::Value, reacted: bool) -> serde_json::Value {
+    json!({"data":{
+        "viewer":{"login":"maid-bot"},
+        "node":{
+            "author": comment["user"], "body": comment["body"],
+            "editor":null, "lastEditedAt":null,
+            "reactionGroups":[{"content":"THUMBS_UP","viewerHasReacted":reacted}]
+        }
+    }})
 }
 
 #[tokio::test]
@@ -162,15 +174,18 @@ async fn repository_pages_retry_after_capacity_returns_during_the_notification_w
             _ if path.starts_with("GET /repos/o/r/git/commits/") => {
                 return ok("", json!({"tree":{"sha":"b".repeat(40)}}));
             }
-            _ if path.ends_with("/reactions") => {
+            "POST /graphql" => {
+                let query: serde_json::Value = serde_json::from_str(body).unwrap();
+                let kind = query["variables"]["id"].as_str().unwrap();
+                assert!(matches!(kind, "issues" | "pulls"));
+                let key = format!("/repos/o/r/{kind}/comments/2/reactions");
+                return ok(
+                    "",
+                    revision(&comment(kind == "pulls"), handled.contains(&key)),
+                );
+            }
+            _ if path.starts_with("POST ") && path.ends_with("/reactions") => {
                 let key = path.split_whitespace().nth(1).unwrap();
-                if path.starts_with("GET ") {
-                    return if handled.contains(key) {
-                        ok("", json!([{"content":"+1","user":{"login":"maid-bot"}}]))
-                    } else {
-                        ok("", "[]")
-                    };
-                }
                 if body.contains("+1") {
                     handled.insert(key.to_owned());
                 }
@@ -237,5 +252,139 @@ async fn repository_pages_retry_after_capacity_returns_during_the_notification_w
         3
     );
     assert_eq!(agent.prompts().len(), 3);
+    server.abort();
+}
+
+#[tokio::test]
+async fn direct_and_inbox_mentions_require_a_trusted_editor_even_with_identical_rest_timestamps() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let agent = FakeAgent::default();
+    let mut worker = Maid::new(
+        client(&listener),
+        idle_worktrees(),
+        AgentPanel::new(vec![Arc::new(agent.clone())]).unwrap(),
+        templates(),
+        "maid-bot",
+        ["dionysuzx", "trusted-editor", "maid-bot"],
+    )
+    .with_auto_review_repos([RepoSlug::parse("o/r").unwrap()])
+    .into_concurrent(2);
+
+    let editor = Arc::new(StdMutex::new(Some("outsider")));
+    let current_editor = editor.clone();
+    let checked = Arc::new(Notify::new());
+    let verified = checked.clone();
+    let reactions = Arc::new(StdMutex::new(Vec::new()));
+    let posted = reactions.clone();
+    let server = tokio::spawn(serve(listener, move |request, _, body| {
+        let mut candidate = comment(true);
+        candidate["updated_at"] = candidate["created_at"].clone();
+        match request.split('?').next().unwrap() {
+            "GET /notifications" => ok("x-poll-interval: 60\r\n", "[]"),
+            "GET /repos/o/r/pulls"
+            | "GET /repos/o/r/issues/comments"
+            | "GET /repos/o/r/issues/1/comments" => ok("", "[]"),
+            "GET /repos/o/r/pulls/comments" | "GET /repos/o/r/pulls/1/comments" => {
+                ok("", json!([candidate]))
+            }
+            "GET /repos/o/r/pulls/comments/2" => ok("", candidate),
+            "GET /repos/o/r/pulls/1" => ok("", pull()),
+            "POST /graphql" => {
+                let mut response = revision(&candidate, false);
+                let node = &mut response["data"]["node"];
+                node["lastEditedAt"] = candidate["created_at"].clone();
+                node["editor"] = json!(
+                    current_editor
+                        .lock()
+                        .unwrap()
+                        .map(|login| json!({"login":login}))
+                );
+                verified.notify_one();
+                ok("", response)
+            }
+            "PATCH /notifications/threads/n1" | "POST /repos/o/r/issues/1/comments" => ok("", "{}"),
+            "POST /repos/o/r/pulls/comments/2/reactions" => {
+                let reaction: serde_json::Value = serde_json::from_str(body).unwrap();
+                posted.lock().unwrap().push(reaction["content"].clone());
+                ok("", "{}")
+            }
+            _ => panic!("unexpected request {request}"),
+        }
+    }));
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        worker.poll_until(checked.notified()),
+    )
+    .await
+    .unwrap();
+    worker.drain().await;
+    assert!(agent.prompts().is_empty());
+    assert!(reactions.lock().unwrap().is_empty());
+
+    let mut inbox = notification("n1");
+    inbox.latest_comment_url = Some(comment(true)["url"].as_str().unwrap().to_owned());
+    for login in [Some("outsider"), None, Some("MAID-BOT")] {
+        *editor.lock().unwrap() = login;
+        let report = worker
+            .handle_notifications(vec![inbox.clone()])
+            .await
+            .unwrap();
+        assert_eq!((report.started, report.failed), (0, 0));
+    }
+    assert!(agent.prompts().is_empty());
+    assert!(reactions.lock().unwrap().is_empty());
+
+    *editor.lock().unwrap() = Some("Trusted-Editor");
+    let report = worker.handle_notifications(vec![inbox]).await.unwrap();
+    worker.drain().await;
+    assert_eq!((report.started, report.failed), (1, 0));
+    assert_eq!(agent.prompts().len(), 1);
+    assert_eq!(*reactions.lock().unwrap(), vec![json!("eyes"), json!("+1")]);
+    server.abort();
+}
+
+#[tokio::test]
+async fn verification_fails_closed_on_partial_results_and_changed_comment_text_or_author() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let github = client(&listener);
+    let original = revision(&comment(false), false);
+    let mention = mention("dionysuzx", "@maid-bot issues");
+    let mut cases = Vec::new();
+    for (pointer, value) in [
+        ("/data/node/body", json!("@maid-bot different")),
+        ("/data/node/author/login", json!("outsider")),
+        ("/data/viewer/login", json!("wrong-bot")),
+        ("/data/node/reactionGroups", json!([])),
+        ("/data/node", json!(null)),
+    ] {
+        let mut data = original.clone();
+        *data.pointer_mut(pointer).unwrap() = value;
+        cases.push(data);
+    }
+    for missing in ["editor", "lastEditedAt"] {
+        let mut data = original.clone();
+        data["data"]["node"]
+            .as_object_mut()
+            .unwrap()
+            .remove(missing);
+        cases.push(data);
+    }
+    let mut partial = original.clone();
+    partial["errors"] = json!([{"message":"editor unavailable"}]);
+    cases.push(partial);
+    let count = cases.len();
+    cases.push(original);
+    let mut replies = cases.into_iter();
+    let server = tokio::spawn(serve(listener, move |request, _, _| {
+        assert_eq!(request, "POST /graphql");
+        ok("", replies.next().unwrap())
+    }));
+    for _ in 0..count {
+        assert!(github.mention_status(&mention, "maid-bot").await.is_err());
+    }
+    assert_eq!(
+        github.mention_status(&mention, "maid-bot").await.unwrap(),
+        MentionStatus::Original
+    );
     server.abort();
 }

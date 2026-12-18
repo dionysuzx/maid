@@ -1,5 +1,6 @@
 # Required.
 bot_login = "maid-bot"
+# Trust the author and, for edited mentions, the most recent editor.
 master_accounts = ["your-name"]
 
 # Optional. Defaults to master_accounts when omitted.
@@ -28,7 +29,7 @@ continuous_review = false
 git_dir = "~/.maid/git"
 max_concurrent_requests = 1
 
-# Optional. This is the one global GitHub REST request-rate knob. Every GitHub
+# Optional. This is the one global GitHub API request-rate knob. Every GitHub
 # API call Maid makes is paced through this budget, including concurrent tasks.
 # Includes conditional polls. At 3600, one request can start each second.
 github_api_requests_per_hour = 3600
