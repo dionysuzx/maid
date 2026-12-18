@@ -1,16 +1,39 @@
-use crate::workspace::Workspace;
+use crate::{
+    antigravity::AntigravityCli, claude::ClaudeCli, codex::CodexCli, config::AgentConfig,
+    workspace::AgentWorkspace,
+};
 use anyhow::{Result, bail};
 use async_trait::async_trait;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{fmt, sync::Arc};
+
+pub fn local_agent(config: &AgentConfig) -> Arc<dyn Agent> {
+    match config.kind {
+        AgentKind::Antigravity => Arc::new(AntigravityCli::new(
+            config.bin.clone(),
+            config.model.clone(),
+            config.effort.clone(),
+        )),
+        AgentKind::Codex => Arc::new(CodexCli::new(
+            config.bin.clone(),
+            config.model.clone(),
+            config.effort.clone(),
+        )),
+        AgentKind::Claude => Arc::new(ClaudeCli::new(
+            config.bin.clone(),
+            config.model.clone(),
+            config.effort.clone(),
+        )),
+    }
+}
 
 #[async_trait]
 pub trait Agent: Send + Sync {
     fn label(&self) -> &AgentLabel;
-    async fn run(&self, workspace: &Workspace, prompt: &str) -> Result<AgentRun>;
+    async fn run(&self, workspace: &AgentWorkspace, prompt: &str) -> Result<AgentRun>;
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentKind {
     Antigravity,
@@ -67,7 +90,7 @@ impl fmt::Display for AgentLabel {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct AgentRun {
     pub response: String,
     pub session_id: Option<String>,
@@ -115,7 +138,7 @@ mod tests {
             &self.0
         }
 
-        async fn run(&self, _workspace: &Workspace, _prompt: &str) -> Result<AgentRun> {
+        async fn run(&self, _workspace: &AgentWorkspace, _prompt: &str) -> Result<AgentRun> {
             unreachable!("panel tests do not run agents")
         }
     }

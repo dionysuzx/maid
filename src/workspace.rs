@@ -1,10 +1,35 @@
 use crate::scratch::Scratch;
+use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
+
+/// Paths available to a running agent. Only the daemon owns the scratch
+/// lock and can remove the workspace, even when another process runs the CLI.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentWorkspace {
+    pub target: String,
+    root: PathBuf,
+    repo: PathBuf,
+    pub(crate) scratch: PathBuf,
+}
+
+impl AgentWorkspace {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn repo(&self) -> &Path {
+        &self.repo
+    }
+
+    pub fn checkout(&self) -> PathBuf {
+        self.root.join("checkout")
+    }
+}
 
 /// The checkout, results and scratch space belong to a single agent.
 /// The linked bare repository is shared across runs.
@@ -52,6 +77,15 @@ impl Workspace {
 
     pub fn checkout(&self) -> PathBuf {
         self.root.join("checkout")
+    }
+
+    pub fn for_agent(&self, target: impl Into<String>) -> AgentWorkspace {
+        AgentWorkspace {
+            target: target.into(),
+            root: self.root.clone(),
+            repo: self.repo.clone(),
+            scratch: self.scratch.path().to_owned(),
+        }
     }
 
     pub async fn remove(self) -> io::Result<()> {

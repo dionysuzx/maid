@@ -1,7 +1,7 @@
 use crate::{
     agent::{Agent, AgentKind, AgentLabel, AgentRun},
     sandbox::AgentSandbox,
-    workspace::Workspace,
+    workspace::AgentWorkspace,
 };
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
@@ -52,7 +52,7 @@ impl Agent for CodexCli {
         &self.label
     }
 
-    async fn run(&self, workspace: &Workspace, prompt: &str) -> Result<AgentRun> {
+    async fn run(&self, workspace: &AgentWorkspace, prompt: &str) -> Result<AgentRun> {
         let output_path = workspace.root().join("codex-last-message.md");
 
         let mut command = AgentSandbox::for_agent(self.label.kind)?.command(workspace, &self.bin);
@@ -254,6 +254,7 @@ enum CodexJsonItem {
 mod tests {
     use super::*;
     use crate::test_support::write_script;
+    use crate::workspace::Workspace;
     use tokio::time::timeout;
 
     // Include disk-backed overlay setup and teardown under build load.
@@ -321,10 +322,13 @@ esac
         );
         let run = |model| CodexCli::new(bin.display().to_string(), model, "low");
         let workspace = Workspace::for_test(temp.path());
-        let result = run("test-model").run(&workspace, "test").await.unwrap();
+        let result = run("test-model")
+            .run(&workspace.for_agent("test"), "test")
+            .await
+            .unwrap();
         assert_eq!(result.response, "json final");
         let err = run("invalid-model")
-            .run(&workspace, "test")
+            .run(&workspace.for_agent("test"), "test")
             .await
             .unwrap_err();
         assert!(err.to_string().contains("invalid model"), "{err}");
@@ -359,7 +363,7 @@ exit 0
 
         let run = timeout(
             RUN_DEADLINE,
-            codex.run(&Workspace::for_test(temp.path()), "test"),
+            codex.run(&Workspace::for_test(temp.path()).for_agent("test"), "test"),
         )
         .await
         .expect("Codex run should not wait for inherited stdout forever")
@@ -396,7 +400,7 @@ sleep 60
 
         let run = timeout(
             RUN_DEADLINE,
-            codex.run(&Workspace::for_test(temp.path()), "test"),
+            codex.run(&Workspace::for_test(temp.path()).for_agent("test"), "test"),
         )
         .await
         .expect("Codex run should not wait forever after task completion")
@@ -432,7 +436,7 @@ python3 -c 'import sys, time; output_path = sys.argv[1]; print("{\"type\":\"thre
 
         let run = timeout(
             RUN_DEADLINE,
-            codex.run(&Workspace::for_test(temp.path()), "test"),
+            codex.run(&Workspace::for_test(temp.path()).for_agent("test"), "test"),
         )
         .await
         .expect("Codex run should wait for ordinary graceful exit after completion")

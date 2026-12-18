@@ -1,4 +1,4 @@
-use crate::{agent::AgentKind, scratch::Scratch, workspace::Workspace};
+use crate::{agent::AgentKind, scratch::Scratch, workspace::AgentWorkspace};
 use anyhow::{Context, Result, ensure};
 use std::{
     env,
@@ -53,7 +53,7 @@ impl AgentSandbox {
     pub async fn check(&self) -> Result<()> {
         let scratch = Scratch::create().context("cannot allocate sandbox storage in /var/tmp")?;
         let output = self
-            .bubblewrap(&scratch)
+            .bubblewrap(scratch.path())
             .args(["--chdir", "/", "--", "/bin/true"])
             .output()
             .await
@@ -67,8 +67,7 @@ impl AgentSandbox {
         Ok(())
     }
 
-    fn bubblewrap(&self, scratch: &Scratch) -> Command {
-        let disk = scratch.path();
+    fn bubblewrap(&self, disk: &Path) -> Command {
         let mut command = Command::new("bwrap");
         command
             .kill_on_drop(true)
@@ -98,9 +97,9 @@ impl AgentSandbox {
         command
     }
 
-    pub fn command(&self, workspace: &Workspace, program: &str) -> Command {
+    pub fn command(&self, workspace: &AgentWorkspace, program: &str) -> Command {
         let mut command = self.bubblewrap(&workspace.scratch);
-        let disk = workspace.scratch.path();
+        let disk = &workspace.scratch;
         // Keep both sides of the linked worktree at their original absolute
         // paths. Git can write its index and refs without changing the cache.
         command
@@ -159,6 +158,7 @@ fn resolve_mount(path: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspace::Workspace;
     use std::{fs, time::Duration};
     use tokio::{io::AsyncReadExt, time::timeout};
 
@@ -205,7 +205,7 @@ mod tests {
         let sandbox = AgentSandbox::new(home, state).unwrap();
         sandbox.check().await.unwrap();
         let output = sandbox
-            .command(&workspace, "sh")
+            .command(&workspace.for_agent("test"), "sh")
             .arg("-ec")
             .arg(
                 r#"
@@ -256,7 +256,7 @@ mod tests {
         let second = Workspace::for_test(parent.path());
         let sandbox = AgentSandbox::for_agent(AgentKind::Codex).unwrap();
         let mut child = sandbox
-            .command(&first, "sh")
+            .command(&first.for_agent("test"), "sh")
             .args(["-ec", "mkdir /tmp/same-name; sleep 30 & echo ready; wait"])
             .spawn()
             .unwrap();
@@ -266,7 +266,7 @@ mod tests {
         assert_eq!(&ready, b"ready\n");
 
         let output = sandbox
-            .command(&second, "mkdir")
+            .command(&second.for_agent("test"), "mkdir")
             .arg("/tmp/same-name")
             .output()
             .await
@@ -295,7 +295,7 @@ mod tests {
 
         let output = AgentSandbox::for_agent(AgentKind::Claude)
             .unwrap()
-            .command(&workspace, "sh")
+            .command(&workspace.for_agent("test"), "sh")
             .arg("-ec")
             .arg(
                 r#"
